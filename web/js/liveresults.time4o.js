@@ -367,8 +367,13 @@
 
     // Intermediate times
     const intermediates = entry.intermediateTimes ?? {};
+    const intermediateEntries = Object.entries(intermediates);
+    if (classInfo.showLapTimes) {
+      intermediateEntries.sort((a, b) =>
+        Number(a[0].split('-')[1]) - Number(b[0].split('-')[1]));
+    }
     var prevSplitTime = 0;
-    for (const [key, val] of Object.entries(intermediates)) {
+    for (const [key, val] of intermediateEntries) {
       if (val?.behind == null || val?.position == null)
         continue;
       const changedSplit = val?.updated ? Math.floor(Date.parse(val.updated) / 1000) : 0;
