@@ -126,7 +126,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 
     searchname = function() {
       var searchtext = $("#searchField").val();
-      $races = "11250, 11206, 11055, 10952, 10686, 10624, 10418, 10347, 10207, 10161, 10076, 10054, 10051, 10012, 10052";
+      $races = "11401, 11250, 11206, 11055, 10952, 10686, 10624, 10418, 10347, 10207, 10161, 10076, 10054, 10051, 10012, 10052";
       if (searchtext.length > 0) {
         $.ajax({
           url: "/api/api.php",
@@ -241,7 +241,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
             </td>
           </tr>
           <tr>
-            <td>Søk i resultater fra tidligere tester. Første test 16.11.2018.</td>
+            <td>Søk i resultater fra tidligere tester (nov 2018 - nov 2026).</td>
           </tr>
           <tr>
             <td>
