@@ -467,11 +467,15 @@ class Emma
 		return $ret;
 	}
 
-	function __construct($compID)
+	function __construct(int $compID)
 	{
 		$this->m_CompId = $compID;
 		$this->m_Conn = self::openConnection();
-		$result = mysqli_query($this->m_Conn, "select * from login where tavid = $compID");
+		$stmt = mysqli_prepare($this->m_Conn, "select * from login where tavid = ?");
+		mysqli_stmt_bind_param($stmt, "i", $compID);
+		mysqli_stmt_execute($stmt);
+		$result = mysqli_stmt_get_result($stmt);
+		mysqli_stmt_close($stmt);
 		if ($tmp = mysqli_fetch_array($result)) {
 			$this->m_Time4oID = $tmp["time4oid"];
 			$this->m_CompName = $tmp["compName"];
