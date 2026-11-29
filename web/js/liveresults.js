@@ -1588,7 +1588,7 @@ var LiveResults;
           reqHeaders = this._ifNoneMatchHeader(this.lastPassingsUpdateEtag);
         }
         else {
-          URLextra = "comp=" + this.competitionId + "&method=getlastpassings&lang=" + this.language;
+          URLextra = "?comp=" + this.competitionId + "&method=getlastpassings&lang=" + this.language;
           URLextra += "&since=" + encodeURIComponent(this.lastPassingsSince) + "&since_dbid=" + this.lastPassingsSinceDbid;
         }
         $.ajax({
