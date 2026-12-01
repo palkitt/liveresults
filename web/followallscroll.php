@@ -1,20 +1,118 @@
 <?php
 date_default_timezone_set("Europe/Oslo");
-$lang = "no";
+$lang = $_GET['lang'] ?? "no";
+if (!is_string($lang) || !preg_match('/\A[a-z]{2}\z/', $lang) || !is_file(__DIR__ . "/templates/emmalang_$lang.php")) {
+	http_response_code(400);
+	exit("Invalid language.");
+}
 
-if (isset($_GET['lang']))
-	$lang = $_GET['lang'];
+$isTime4oComp = isset($_GET['time4o']);
+$compID = $_GET['comp'] ?? null;
+if (!is_string($compID) || ($isTime4oComp
+	? !preg_match('/\A[A-Za-z0-9_-]+\z/', $compID)
+	: !preg_match('/\A[0-9]+\z/', $compID) || (int)$compID > 2147483647)) {
+	http_response_code(400);
+	exit("Invalid competition ID.");
+}
+
+$firstValue = $_GET['first'] ?? '1';
+$lastValue = $_GET['last'] ?? '999';
+$validInteger = static function ($value): bool {
+	return is_string($value)
+		&& preg_match('/\A[0-9]{1,10}\z/', $value)
+		&& (float)$value <= 2147483647;
+};
+if (!$validInteger($firstValue) || !$validInteger($lastValue)) {
+	http_response_code(400);
+	exit("Invalid class range.");
+}
+$first = (int)$firstValue;
+$last = (int)$lastValue;
+if ($first < 1 || $last < $first) {
+	http_response_code(400);
+	exit("Invalid class range.");
+}
+
+$speedValue = $_GET['speed'] ?? '5';
+if (!is_string($speedValue) || !preg_match('/\A(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)\z/', $speedValue)) {
+	http_response_code(400);
+	exit("Invalid scroll speed.");
+}
+$speed = (float)$speedValue;
+if (!is_finite($speed) || $speed < 1 || $speed > 20) {
+	http_response_code(400);
+	exit("Invalid scroll speed.");
+}
 
 include_once("templates/emmalang_en.php");
 include_once("templates/emmalang_$lang.php");
-include_once("templates/classEmma.class.php");
 include_once("templates/datatablesURL.php");
 
 $isLocal = ($_SERVER['HTTP_HOST'] == 'localhost' || $_SERVER['SERVER_NAME'] == 'localhost');
 
-header('Content-Type: text/html; charset=' . $CHARSET);
+if (!$isTime4oComp) {
+	include_once("templates/classEmma.class.php");
+	$currentComp = new Emma((int)$compID);
+	$Time4oID = $currentComp->Time4oID();
+	error_log("followallscroll.php: Time4oID for LiveRes competition " . $compID . ": " . $Time4oID);
+	if ($Time4oID != "") {
+		$isTime4oComp = true;
+		$compID = $Time4oID;
+	}
+}
 
-$currentComp = new Emma($_GET['comp']);
+if ($isTime4oComp) {
+	$CHARSET = 'utf-8';
+	$url = "https://center.time4o.com/api/v1/race/" . rawurlencode((string)$compID);
+	$json = file_get_contents($url);
+	$data = $json === false ? null : json_decode($json, true);
+	if (!is_array($data)
+		|| json_last_error() !== JSON_ERROR_NONE
+		|| !isset($data["data"])
+		|| !is_array($data["data"])
+		|| !isset($data["data"]["title"], $data["data"]["date"])
+		|| !is_string($data["data"]["title"])
+		|| !is_string($data["data"]["date"])) {
+		http_response_code(502);
+		exit("Unable to load Time4o competition information.");
+	}
+	$currentComp = $data["data"];
+	$compName = $currentComp["title"];
+	$compDate = $currentComp["date"];
+	if (isset($currentComp["event"]) && !is_array($currentComp["event"])) {
+		http_response_code(502);
+		exit("Invalid Time4o competition information.");
+	}
+	if (isset($currentComp["event"]["timezone"]) && !is_string($currentComp["event"]["timezone"])) {
+		http_response_code(502);
+		exit("Invalid Time4o competition information.");
+	}
+	$timeZone = $currentComp["event"]["timezone"] ?? "Europe/Oslo";
+	$eventTimeZoneDiff = 0;
+	$massStartSorting = false;
+	$showTenths = false;
+	$highTime = 60;
+	$rankedStartlist = -1;
+	$qualLimits = "";
+	$qualClasses = "";
+	$classListUrl = "https://center.time4o.com/api/v1/race/" . rawurlencode((string)$compID) . "/raceClass";
+	$classListData = null;
+} else {
+	$compName = $currentComp->CompName();
+	$compDate = $currentComp->CompDate();
+	$eventTimeZoneDiff = $currentComp->TimeZoneDiff();
+	$timeZone = "Europe/Oslo";
+	$massStartSorting = $currentComp->MassStartSorting();
+	$showTenths = $currentComp->ShowTenthOfSeconds();
+	$highTime = $currentComp->HighTime();
+	$rankedStartlist = $currentComp->RankedStartlist();
+	$qualLimits = $currentComp->QualLimits();
+	$qualClasses = $currentComp->QualClasses();
+	$classListUrl = "api/api.php";
+	$classListData = array("comp" => $compID, "method" => "getclasses");
+}
+
+header('Content-Type: text/html; charset=' . $CHARSET);
 
 $showPath = true;
 
@@ -26,7 +124,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 <html>
 
 <head>
-	<title><?= $_TITLE ?> :: <?= $currentComp->CompName() ?> [<?= $currentComp->CompDate() ?>]</title>
+	<title><?= htmlspecialchars((string)$_TITLE, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?> :: <?= htmlspecialchars($compName, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?> [<?= htmlspecialchars($compDate, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') ?>]</title>
 
 	<META HTTP-EQUIV="expires" CONTENT="-1">
 	<meta http-equiv="Content-Type" content="text/html;charset=<?= $CHARSET ?>">
@@ -39,6 +137,9 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 	<script src="<?= $DataTablesURL ?>datatables.min.js"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.js"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
+	<?php if ($isTime4oComp) { ?>
+		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
+	<?php } ?>
 	<script language="javascript" type="text/javascript">
 		var Resources = {
 			_TITLE: "<?= $_TITLE ?>",
@@ -103,6 +204,17 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 		runnerStatus[13] = "<?= $_STATUSFINISHED ?>";
 
 		function handleGetClasses(data, compID, first, last) {
+			<?php if ($isTime4oComp) { ?>
+				if (!data || !Array.isArray(data.data)) {
+					return;
+				}
+				var classNormalizer = Object.create(LiveResults.AjaxViewer.prototype);
+				var classes = classNormalizer.Time4oClassesToLiveres(data).classes;
+				data = {
+					status: "OK",
+					classes: classes
+				};
+			<?php } ?>
 			if (data != null && data.status == "OK") {
 				if (!data.classes || !$.isArray(data.classes) || data.classes.length == 0) {
 					return null;
@@ -156,33 +268,38 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 							divR.id = divResults;
 
 							res[j] = new LiveResults.AjaxViewer(<?= ($isLocal ? "true" : "false") ?>, compID, "no", "divClasses", "divLastPassings", resultsHeader, divResults,
-								"txtResetSorting", Resources, false, true, "setAutomaticUpdateText", "setCompactViewText", runnerStatus, false, "", false, "", null, true);
+								"txtResetSorting", Resources, false, true, "setAutomaticUpdateText", "setCompactViewText", runnerStatus, false, "", false, <?= ($isTime4oComp ? "true" : "false") ?>, null, true);
 							res[j].highTime = 0;
 							res[j].noSplits = true;
-							res[j].compDate = "<?= $currentComp->CompDate(); ?>";
-							res[j].eventTimeZoneDiff = <?= $currentComp->TimeZoneDiff(); ?>;
+							res[j].compDate = <?= json_encode($compDate, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>;
+							res[j].eventTimeZoneDiff = <?= $eventTimeZoneDiff ?>;
+							res[j].timeZone = <?= json_encode($timeZone, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>;
 
-							<?php if ($currentComp->MassStartSorting()) { ?>
+							<?php if ($massStartSorting) { ?>
 								res[j].curClassIsMassStart = true;
 							<?php } ?>
 
-							<?php if ($currentComp->ShowTenthOfSeconds()) { ?>
+							<?php if ($showTenths) { ?>
 								res[j].setShowTenth(true);
 							<?php } ?>
 
-							<?php if ($currentComp->HighTime()) { ?>
-								res[j].highTime = <?= $currentComp->HighTime(); ?>
+							<?php if ($highTime) { ?>
+								res[j].highTime = <?= $highTime ?>
 							<?php } ?>
 
-							<?php if ($currentComp->RankedStartlist() > -1) { ?>
-								res[j].rankedStartlist = <?= $currentComp->RankedStartlist(); ?>
+							<?php if ($rankedStartlist > -1) { ?>
+								res[j].rankedStartlist = <?= $rankedStartlist ?>
+							<?php } ?>
+
+							<?php if ($isTime4oComp) { ?>
+								res[j].activeClasses = classes;
 							<?php } ?>
 
 							res[j].chooseClass(className);
 
 							// Qualification limits and classes (last limit is default)
-							res[j].qualLimits = [<?= $currentComp->QualLimits(); ?>];
-							res[j].qualClasses = [<?= $currentComp->QualClasses(); ?>];
+							res[j].qualLimits = [<?= $qualLimits ?>];
+							res[j].qualClasses = [<?= $qualClasses ?>];
 
 							j++;
 						}
@@ -194,15 +311,19 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 
 
 		$(document).ready(function() {
-			first = <?= (isset($_GET['first']) ? $_GET['first'] : 1) ?>;
-			last = <?= (isset($_GET['last']) ? $_GET['last'] : 999) ?>;
+			first = <?= $first ?>;
+			last = <?= $last ?>;
 			$.ajax({
-				url: "api/api.php",
-				data: "comp=" + <?= $_GET['comp'] ?> + "&method=getclasses",
+				url: <?= json_encode($classListUrl) ?>,
+				<?php if ($classListData !== null) { ?>
+					data: <?= json_encode($classListData, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>,
+				<?php } ?>
 				success: function(data) {
-					handleGetClasses(data, <?= $_GET['comp'] ?>, first, last);
+					handleGetClasses(data, <?= json_encode((string)$compID, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>, first, last);
 				},
-				error: function() {},
+				error: function(xhr, status, error) {
+					console.error("Failed to load competition classes:", status, error);
+				},
 				dataType: "json"
 			});
 
@@ -233,7 +354,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 		}
 
 		var stepSize = 1;
-		var speed = <?= (isset($_GET['speed']) ? $_GET['speed'] : 5) ?>;
+		var speed = <?= json_encode($speed, JSON_PRESERVE_ZERO_FRACTION) ?>;
 		var delayTime = 25 * (5 / speed);
 
 		function pageScroll() {
