@@ -16,7 +16,7 @@ var Messages;
       this.runnerListUpdateInterval = 30000;
       this.runnerListTimer = null;
       this.lastRunnerListHash = "";
-      this.lastClassListHash = "";
+      this.classesSource = null;
       this.runnerStatus = [];
       this.currentTable = null;
       this.messagesData = null;
@@ -421,24 +421,20 @@ var Messages;
     AjaxViewer.prototype.updateClassList = function () {
       var _this = this;
       clearTimeout(this.runnerListTimer);
-      $.ajax({
-        url: _this.Time4oApiURL + "race/" + this.time4oid + "/raceClass",
-        headers: _this.lastClassListHash ? { 'If-None-Match': _this.lastClassListHash } : {},
-        success: function (data, status, resp) {
-          if (resp.status == 200) {
-            _this.lastClassListHash = resp.getResponseHeader("etag").slice(1, -1);
-            data.status = "OK";
-            data = _this.Time4oClassesToLiveres(data);
-            _this.activeClasses = data.classes;
-          }
-          else
-            data = { status: "NOT MODIFIED" };
-          _this.updateRunnerList();
-        },
-        error: function () {
-          _this.runnerListTimer = setTimeout(function () { _this.updateClassList(); }, _this.runnerListUpdateInterval);
-        },
-        dataType: "json"
+      if (!this.classesSource)
+        this.classesSource = Messages.createSource({
+          provider: "time4o", baseUrl: this.Time4oApiURL, competitionId: this.time4oid,
+          pollAfterMs: this.runnerListUpdateInterval,
+          normalizeTime4oClasses: this.Time4oClassesToLiveres.bind(this)
+        });
+      return this.classesSource.getClasses().then(result => {
+        this.activeClasses = result.data.classes;
+        this.updateRunnerList();
+        return result;
+      }).catch(error => {
+        console.error("Failed to load competition classes:", error);
+        _this.runnerListTimer = setTimeout(function () { _this.updateClassList(); }, _this.runnerListUpdateInterval);
+        return null;
       });
     };
 

@@ -53,7 +53,13 @@ var LiveResults;
       this.resUpdateTimeout = null;
       this.updatePredictedTimeTimer = null;
       this.updateStartRegistrationTimer = null;
-      this.lastClassListHash = "";
+      this.resultsSource = null;
+      this.classListRequest = null;
+      this.classListController = null;
+      this.classListError = null;
+      this.classListFailures = 0;
+      this.classListNeedsRender = true;
+      this.classListFirst = false;
       this.lastRunnerListHash = "";
       this.lastPassingsSince = "";
       this.lastPassingsSinceDbid = 0;
@@ -261,63 +267,85 @@ var LiveResults;
 
 
     // Update the classlist
+    AjaxViewer.prototype.getResultsSource = function () {
+      if (!this.resultsSource)
+        this.resultsSource = LiveResults.createSource({
+          provider: this.Time4oServer ? "time4o" : this.EmmaServer ? "emma" : "liveres",
+          baseUrl: this.apiURL, competitionId: this.competitionId, language: this.language,
+          pollAfterMs: this.classUpdateInterval,
+          normalizeTime4oClasses: this.Time4oClassesToLiveres?.bind(this)
+        });
+      return this.resultsSource;
+    };
+
+
     AjaxViewer.prototype.updateClassList = function (first = false) {
+      clearTimeout(this.classUpdateTimer);
+      this.classUpdateTimer = null;
       if (!this.updateAutomatically)
-        return
-      var _this = this;
+        return Promise.resolve(null);
+      this.classListFirst = first || this.classListFirst;
+      if (this.classListRequest)
+        return this.classListRequest;
       this.inactiveTimer += this.classUpdateInterval / 1000;
-      var URLextra, headers;
-      if (this.Time4oServer) {
-        URLextra = "race/" + this.competitionId + "/raceClass";
-        headers = this.lastClassListHash ? { 'If-None-Match': this.lastClassListHash } : {};
-      }
-      else if (this.EmmaServer) {
-        URLextra = this.competitionId + "/classes";
-        headers = this.lastClassListHash ? { 'If-None-Match': this.lastClassListHash } : {};
-      }
-      else {
-        URLextra = "?comp=" + this.competitionId + "&method=getclasses&last_hash=" + this.lastClassListHash;
-        headers = {};
-      }
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: headers,
-        dataType: "json",
-        success: function (data, status, resp) {
-          if (_this.Time4oServer || _this.EmmaServer) {
-            data = data || {};
-            if (resp.status == 200) {
-              var etag = _this._extractEtag(resp);
-              if (etag)
-                _this.lastClassListHash = etag;
-              data.status = "OK";
-            }
-            else if (resp.status == 304) {
-              data.status = "NOT MODIFIED";
-            }
-            data.lastchanged = false;
-            data.rt = _this.classUpdateInterval / 1000;
+      const controller = new AbortController();
+      this.classListController = controller;
+      let retryAfterMs = 0;
+      this.classListRequest = Promise.resolve()
+        .then(() => this.getResultsSource().getClasses({ signal: controller.signal }))
+        .then(result => {
+          if (this.classListController !== controller || controller.signal.aborted)
+            return null;
+          this.classUpdateInterval = result.meta.pollAfterMs;
+          this.classListError = null;
+          this.classListFailures = 0;
+          if (result.changed)
+            this.classListNeedsRender = true;
+          if (this.classListNeedsRender || this.classListFirst) {
+            this.handleUpdateClassListResponse(result.data, this.classListFirst);
+            this.classListNeedsRender = false;
+            this.classListFirst = false;
           }
-          _this.handleUpdateClassListResponse(data, first);
-        },
-        error: function () {
-          _this.classUpdateTimer = setTimeout(function () { _this.updateClassList(first); }, _this.classUpdateInterval);
-        }
-      });
+          return result;
+        })
+        .catch(error => {
+          if (this.classListController !== controller || controller.signal.aborted)
+            return null;
+          this.classListError = error;
+          this.classListFailures++;
+          retryAfterMs = error.retryAfterMs ?? 0;
+          console.error("Failed to load competition classes:", error);
+          return null;
+        })
+        .finally(() => {
+          if (this.classListController !== controller)
+            return;
+          this.classListController = null;
+          this.classListRequest = null;
+          if (this.updateAutomatically && this.isCompToday() && this.classUpdateInterval > 0) {
+            const delay = Math.min(this.classUpdateInterval * 2 ** Math.max(0, this.classListFailures - 1),
+              Math.max(this.classUpdateInterval, 60000));
+            // Browser timers overflow above their signed 32-bit delay limit.
+            const schedule = remaining => {
+              const wait = Math.min(remaining, 2147483647);
+              this.classUpdateTimer = setTimeout(() => {
+                if (remaining > wait)
+                  schedule(remaining - wait);
+                else
+                  this.updateClassList();
+              }, wait);
+            };
+            schedule(Math.max(delay, retryAfterMs));
+          }
+        });
+      return this.classListRequest;
     };
 
 
     AjaxViewer.prototype.handleUpdateClassListResponse = function (data, first) {
-      var _this = this;
-      if (data.rt > 0)
-        this.classUpdateInterval = data.rt * 1000;
       if (data != null && data.status == "OK") {
-        if (this.Time4oServer) {
-          data = this.Time4oClassesToLiveres(data);
+        if (this.Time4oServer)
           this.activeClasses = data.classes;
-        }
-        else if (!this.EmmaServer)
-          this.lastClassListHash = data.hash;
         this.courseNames = data.courses;
         if (data.infotext)
           $('#divInfoText').html(data.infotext);
@@ -348,8 +376,8 @@ var LiveResults;
           const sprintFiRe = this.Time4oServer ? /\bFinale$/ : /\|\s*Finale/;
 
           for (var i = 0; i < nClass; i++) {
-            var className = this.EmmaServer ? classes[i] : classes[i].className;
-            var classNameNext = (i == nClass - 1 ? "" : (this.EmmaServer ? classes[i + 1] : classes[i + 1].className));
+            var className = classes[i].className;
+            var classNameNext = (i == nClass - 1 ? "" : classes[i + 1].className);
             this.courses[className] = (classes[i].courses != undefined ? classes[i].courses : []);
             var relay = relayNext;
             var sprint = sprintNext;
@@ -483,8 +511,6 @@ var LiveResults;
           }
         }
       }
-      if (_this.isCompToday())
-        this.classUpdateTimer = setTimeout(function () { _this.updateClassList(); }, _this.classUpdateInterval);
     };
 
 
@@ -3345,12 +3371,17 @@ var LiveResults;
         $("#" + this.setAutomaticUpdateText).html("<b>" + this.resources["_AUTOUPDATE"] + ":</b> " + this.resources["_ON"] + " | <a href=\"javascript:LiveResults.Instance.setAutomaticUpdate(false);\">" + this.resources["_OFF"] + "</a>");
         this.updateLastPassings();
         this.checkForClassUpdate();
+        this.updateClassList();
       }
       else {
         clearTimeout(this.resUpdateTimeout);
         clearTimeout(this.passingsUpdateTimer);
         clearTimeout(this.radioPassingsUpdateTimer);
         clearTimeout(this.classUpdateTimer);
+        this.classUpdateTimer = null;
+        this.classListController?.abort();
+        this.classListController = null;
+        this.classListRequest = null;
         $("#" + this.setAutomaticUpdateText).html("<b>" + this.resources["_AUTOUPDATE"] + ":</b> <a href=\"javascript:LiveResults.Instance.setAutomaticUpdate(true);\">" + this.resources["_ON"] + "</a> | " + this.resources["_OFF"] + "");
         if (this.currentTable) {
           $.each(this.currentTable.fnGetNodes(), function (idx, obj) {
@@ -3627,8 +3658,12 @@ var LiveResults;
       if (this.Time4oServer) {
         URLextra = "race/" + this.competitionId + "/entry?organisationId=" + clubName;
       }
-      else {
+      else if (this.EmmaServer) {
         URLextra = this.competitionId + "/clubresults?club=" + encodeURIComponent(clubName);
+      }
+      else {
+        URLextra = "?comp=" + this.competitionId + "&method=getclubresults&unformattedTimes=true&club="
+          + encodeURIComponent(clubName) + (this.isMultiDayEvent ? "&includetotal=true" : "");
       }
 
       $.ajax({

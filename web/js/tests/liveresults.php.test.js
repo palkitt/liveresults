@@ -6,6 +6,8 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { createServer } = require("node:net");
+global.window = { LiveResults: {} };
+require("../liveresults.source.js");
 
 const php = process.env.PHP_BINARY || "php";
 const available = spawnSync(php, ["-n", "--version"], { encoding: "utf8" });
@@ -96,6 +98,26 @@ test("isolated LiveRes PHP endpoints", {
     child.stderr.on("data", chunk => { output += chunk; });
     const [code] = await once(child, "exit");
     assert.equal(code, 0, output + serverLog);
+  });
+
+  await t.test("the actual fetch adapter reads and revalidates the actual PHP classes endpoint", async () => {
+    const source = window.LiveResults.createSource({
+      provider: "liveres", baseUrl: new URL("api.php", base).href, competitionId: "1", language: "en"
+    });
+    const first = await source.getClasses();
+    assert.equal(first.changed, true);
+    assert.equal(first.data.classes[0].id, "Fixture Open");
+    first.data.classes[0].className = "Renderer mutation";
+    const second = await source.getClasses();
+    assert.equal(second.meta.httpStatus, 304);
+    assert.equal(second.changed, false);
+    assert.equal(second.data.classes[0].className, "Fixture Open");
+    await setState({ courseName: "Renamed Course" });
+    const changed = await source.getClasses();
+    assert.equal(changed.changed, true);
+    assert.equal(changed.data.courses[0].Name, "Renamed Course");
+    assert.equal(changed.data.hash, first.data.hash);
+    assert.notEqual(changed.meta.etag, first.meta.etag);
   });
 
   await t.test("all mapped read representations support unchanged HTTP responses", async () => {

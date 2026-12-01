@@ -49,12 +49,13 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 
   <script src="<?= $DataTablesURL ?>datatables.min.js"></script>
   <script language="javascript" type="text/javascript" src="js/jquery.prompt.js"></script>
-  <script language="javascript" type="text/javascript" src="js/liveresults.js"></script>
+  <script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201"></script>
   <script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
   <script language="javascript" type="text/javascript" src="js/liveresults.radio.js"></script>
   <?php if ($isTime4oComp) { ?>
     <script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
   <?php } ?>
+  <script src="js/liveresults.source.js?v=20261201"></script>
   <script language="javascript" type="text/javascript">
     let wakeLock = null;
     async function enableNoSleep() {

@@ -35,11 +35,12 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 	<link rel="stylesheet" href="css/style-liveres.css?a">
 
 	<script language="javascript" type="text/javascript" src="<?= $DataTablesURL ?>datatables.min.js"></script>
-	<script language="javascript" type="text/javascript" src="js/messages.js"></script>
+	<script language="javascript" type="text/javascript" src="js/messages.js?v=20261201"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
 	<?php if ($isTime4oComp) { ?>
 		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
 	<?php } ?>
+	<script src="js/liveresults.source.js?v=20261201"></script>
 
 	<script language="javascript" type="text/javascript">
 		var runnerStatus = Array();

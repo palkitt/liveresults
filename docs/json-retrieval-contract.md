@@ -2,10 +2,10 @@
 
 ## Status
 
-Steps 1-2 are accepted and committed. Step 3 implements the LiveRes PHP portion
-and is awaiting review and commit. The browser transport/adapters are not yet
-migrated. See the [measured baseline](json-retrieval-baseline.md) for the
-pre-migration behavior.
+Steps 1-3 are accepted and committed. Step 4 implements the shared browser
+transport and the classes slice for all three providers and is awaiting review
+and commit. Other result/runner/passing reads still use their existing paths.
+See the [measured baseline](json-retrieval-baseline.md) for pre-migration behavior.
 
 Existing conversion behavior is protected by focused tests. The new
 [HTTP acceptance suite](../web/js/tests/liveresults.http-contract.test.js)
@@ -89,7 +89,8 @@ Every snapshot operation resolves to:
 - A valid `200` with empty arrays is changed data and must clear obsolete rows.
 - `meta.etag` is the exact raw response validator, or `null` if absent.
   Clear a previous validator after a `200` without one. A `304` that omits its
-  ETag retains the validator used for that request.
+  ETag retains the validator used for that request. Malformed response ETags
+  are protocol errors, not outgoing wildcard or invented validators.
 - `serverDate` is parsed HTTP Date in epoch milliseconds, or `null` if absent
   or unusable. It is not a fabricated server clock.
 - `receivedAt` is the local completion timestamp after reading/validating the
@@ -105,7 +106,9 @@ Polling metadata precedence:
 Convert seconds to milliseconds once. Preserve zero as no automatic poll;
 apply the provider's existing minimum only to positive intervals. A present
 but malformed/negative interval is a protocol error, not an excuse to silently
-poll faster or substitute success metadata.
+poll faster or substitute success metadata. A bodyless `304` without new
+interval metadata retains the last accepted interval, including zero; a fresh
+`200` without any interval metadata uses the configured operation default.
 
 ### Passing delivery
 
@@ -252,7 +255,8 @@ Do not change authentication, write behavior, or enable credentialed requests.
 | Full invalidation | Change only course name, split definition, info, counts, active status, interval, runner name, deletion, or result; retain validators when formatted bytes stay identical | Step 3 deterministic PHP/data fixtures; not production mutations |
 | Passing compatibility | Empty initial/recovery batches with `If-None-Match: ""`, subsequent `304`, legacy abbreviated responses, unchanged radio/compound cursors | Step 3 PHP endpoint harness |
 | Transport | No JSON parse on `304`, one cache-miss recovery, missing ETag, raw weak tags, Time4o exception, valid empty arrays, invalid JSON/API responses | Step 4 fake-fetch unit tests against actual transport |
-| Ownership | Caller mutation isolation, resource variants, multiple viewers, Time4o metadata invalidation on unchanged entries | Step 4 transport/adapter tests |
+| Ownership | Caller mutation isolation, resource variants, multiple viewers | Step 4 transport/adapter tests |
+| Metadata dependencies | Time4o metadata invalidation on unchanged entries | Existing conversion tests; Step 5 result-adapter integration |
 | Lifecycle | Aborts, timeouts, late responses, retry reset/cap, `Retry-After`, one timer, pause/resume | Steps 4-5 with deterministic clocks |
 | Passing delivery | Snapshot/delta transitions, retries, unchanged polls, tied timestamps/controls, batch limits | Step 6 stream tests |
 
@@ -265,8 +269,8 @@ HTTP tests mean an unavailable environment, not verified endpoint compliance.
 No new dependencies are required:
 
 ```powershell
-node --test web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.php.test.js
-npx --no-install eslint web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.php.test.js web\js\tests\liveresults.http-contract.test.js
+node --test web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.php.test.js
+npx --no-install eslint web\js\liveresults.source.js web\js\liveresults.js web\js\messages.js web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.php.test.js
 php -n -l web\api\jsonresponse.php
 php -n -l web\api\api.php
 php -n -l web\api\radioapi.php
@@ -291,7 +295,8 @@ No database, credentials, PHP package, or shared XAMPP service is required.
 
 For an additional real-database check, configure an isolated, deterministic
 LiveRes test database with a competition and stable update factor, then start
-the PHP API using its normal configuration. Do not point this harness at a production competition.
+the PHP API using its normal configuration. Do not point this harness at a
+production competition.
 It performs only GET/OPTIONS, but assumes stable responses during the run.
 
 ```powershell
@@ -303,6 +308,7 @@ Remove-Item Env:\LIVERES_TEST_API_URL, Env:\LIVERES_TEST_COMPETITION
 
 Set both variables explicitly. If a URL is supplied without a valid numeric
 competition ID, the suite fails rather than falling back to an arbitrary event.
+
 ### Step 3 evidence and remaining limits
 
 - The isolated harness covers every migrated read, full-representation
@@ -330,5 +336,89 @@ competition ID, the suite fails rather than falling back to an arbitrary event.
 
 Deploy [the shared helper](../web/api/jsonresponse.php) before or atomically
 with [the general API](../web/api/api.php) and
-[the radio API](../web/api/radioapi.php). Existing JavaScript is unchanged and
-continues using legacy behavior; new browser transport comes in later steps.
+[the radio API](../web/api/radioapi.php). Step 3 itself left existing JavaScript
+unchanged; Step 4 migrates classes only.
+
+## 7. Implemented classes slice (Step 4 review)
+
+[The shared source script](../web/js/liveresults.source.js) exports
+`JsonTransport`, `RetrievalError`, and `createSource` on the existing
+`LiveResults` namespace (or `Messages` on the message page). Load it after the
+viewer, common helpers, and any Time4o converter, before constructing viewers.
+The source currently exposes `getClasses`; later operations are not yet migrated.
+
+```javascript
+const source = LiveResults.createSource({
+  provider: "liveres",
+  baseUrl: "api/api.php",
+  competitionId: "1",
+  language: "en"
+});
+const result = await source.getClasses({ signal: controller.signal });
+```
+
+For Time4o, pass the existing converter as
+`normalizeTime4oClasses: viewer.Time4oClassesToLiveres.bind(viewer)`.
+The adapter isolates outgoing strong-tag unquoting; stored/exposed ETags and
+weak tags are unchanged. Emma names become `{ id, className }` objects before
+the common renderer/sorter, and LiveRes retains course/count/info metadata.
+An optional `pollAfterMs` sets the caller's existing fallback cadence: 60 seconds
+for the main class menu, 30 seconds for the message page's combined runner cycle.
+
+The transport owns raw snapshots per instance and canonical resource identity.
+It validates JSON, provider arrays, intervals, and ETag syntax before replacing
+a snapshot. Renderers receive separate normalized data. `304` never calls JSON
+parsing; one cache-miss recovery is allowed. Requests use native fetch,
+`cache: "no-store"`, `credentials: "omit"`, a 15-second timeout covering body
+reading/recovery, and caller cancellation. Late aborted data cannot enter cache.
+This requires browsers with fetch, AbortController/AbortSignal cancellation,
+URL, and structuredClone support.
+
+[The main viewer](../web/js/liveresults.js) now coalesces classes loads and owns
+one classes timer outside the renderer. It uses response metadata, preserves
+zero, bounds retry backoff, honors valid `Retry-After`, and splits long waits
+to avoid browser timer overflow. Pause aborts the owned request; resume can
+start a new request without accepting the old response. Failed loads preserve
+the menu and set `classListError` with console reporting; broader localized
+stale/error UI remains Step 5. No result-table lifecycle was migrated here.
+
+[Scrolling](../web/followallscroll.php) and
+[message-page](../web/js/messages.js) classes also use this adapter contract.
+Scrolling still fetches classes once before creating its viewers. The message
+page still uses its existing runner-owned 30-second cycle; runner retrieval
+and its scheduler are deliberately not rewritten in this step.
+Administrative control-editing reads remain outside this result-view migration.
+
+Review follow-up: initial LiveRes club reads now use the same query-style
+`api.php?comp=...&method=getclubresults` endpoint as their polling requests.
+Previously the initial-load branch incorrectly used Emma's REST path for
+every non-Time4o source, producing `api.php10002/clubresults` on localhost.
+This is a routing fix only, not the Step 5 club transport migration. All 10
+viewer tests pass, including initial/polling URL checks for all three providers
+both locally and remotely, preserving multiday options.
+
+### Verification and deployment
+
+- 45 targeted Node tests passed with none skipped, including the nested HTTP
+  contract suite against isolated PHP. The new tests cover transport failures,
+  ownership, resource variants, all three classes adapters, one polling timer,
+  retry limits, pause/resume, and cached render recovery.
+- The actual fetch adapter was exercised against the actual isolated PHP
+  endpoint for `200`, `304`, caller mutation isolation, and course-metadata-only
+  invalidation with an unchanged legacy hash.
+- Focused ESLint and syntax checks for the five changed PHP pages passed.
+- A browser smoke test loaded the actual scripts and rendered all three menus
+  against fictional loopback endpoints on another origin. Each provider made
+  one initial `200`, one allowed `204` preflight, and one conditional `304`;
+  the weak LiveRes, bare outgoing Time4o, and quoted Emma validators were
+  confirmed. No poll remained after the zero-interval response. Its minimal
+  DOM helper was not a replacement for full DataTables/navigation testing.
+- No production event or private database was used. Full hosted-page
+  navigation, live update latency, and deployment-specific CORS remain staging
+  checks; the browser fixture does not establish upstream availability.
+
+Deploy `liveresults.source.js` with the updated viewer/message scripts and all
+five affected PHP page references, after the Step 3 server support. Script URLs
+are versioned `20261201` to avoid stale cached clients missing the dependency.
+Roll back these client assets/page references together if necessary; keep the
+backward-compatible PHP support.
