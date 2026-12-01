@@ -328,7 +328,11 @@ results, runners, passings, and legacy unchanged responses. They are hand-built
 from the current PHP emitters and JavaScript consumers, not production
 captures. Identifiers, names, card values, and timestamps are fictional.
 Validators are opaque fixture tokens, not calculated hashes or asserted future
-contracts. No tests or implementation consume this file yet.
+contracts. Step 2's converter regression tests now consume these examples;
+runtime implementation does not.
+
+The target [retrieval contract](json-retrieval-contract.md) specifies response
+ownership, HTTP/legacy precedence, cancellation, and the Time4o exception.
 
 Step 2 should extend focused cases for weak/list/wildcard validators,
 invalid JSON, HTTP/API errors, cancellation, cached revisits, metadata
