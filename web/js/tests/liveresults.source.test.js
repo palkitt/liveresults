@@ -48,9 +48,109 @@ function source(provider, transport, options = {}) {
     normalizeTime4oClasses: normalizer.Time4oClassesToLiveres.bind(normalizer),
     normalizeTime4oResults: normalizer.Time4oResultsToLiveres.bind(normalizer),
     normalizeTime4oClub: normalizer.Time4oClubResultsToLiveres.bind(normalizer),
+    normalizeTime4oRunners: normalizer.Time4oEntryListToLiveres.bind(normalizer),
+    radioBaseUrl: "https://fixture.example/radioapi.php",
+    normalizeEmmaPassings: payload => ({ ...payload, status: "OK",
+      passings: payload.passings.map(passing => ({ ...passing, runnerName: passing.name })) }),
     ...options
   });
 }
+
+test("passing adapters keep cursors independent from ETags and revalidate empty deltas", async () => {
+  const initial = { status: "OK", passings: [{ runnerName: "Initial" }],
+    since: "2026-01-01 10:00:00", since_dbid: 1, since_control: 31 };
+  const next = { status: "OK", passings: [], since: initial.since, since_dbid: 1, since_control: 31 };
+  const { transport, calls } = transportWith([
+    json(initial, { ETag: 'W/"initial"' }), json(next, { ETag: 'W/"empty"' }), unchanged()
+  ]);
+  const adapter = source("liveres", transport);
+  const first = await adapter.getLastPassings();
+  assert.equal(first.delivery, "snapshot");
+  assert.deepEqual(first.cursor, { timestamp: initial.since, dbid: 1, control: 31 });
+  const second = await adapter.getLastPassings({ cursor: first.cursor });
+  assert.equal(second.delivery, "delta");
+  assert.deepEqual(second.cursor, first.cursor);
+  const third = await adapter.getLastPassings({ cursor: first.cursor });
+  assert.equal(third.changed, false);
+  assert.equal(calls[0].headers["If-None-Match"], '""');
+  assert.equal(calls[1].headers["If-None-Match"], '""');
+  assert.equal(calls[2].headers["If-None-Match"], 'W/"empty"');
+  assert.equal(new URL(calls[1].url).searchParams.get("since_control"), "31");
+  assert.equal(new URL(calls[1].url).searchParams.get("cursor_v2"), "1");
+});
+
+test("radio and runners use provider operations and preserve filters and snapshots", async () => {
+  const changes = { status: "OK", passings: [], since: "", since_dbid: 0, since_control: 0 };
+  const { transport, calls } = transportWith([
+    json(responses.liveresRunners.body), json(changes), json({ status: "OK", passings: [] })
+  ]);
+  const adapter = source("liveres", transport);
+  assert.equal((await adapter.getRunners()).data.runners.length, 1);
+  const radio = await adapter.getRadioPassings({ code: 31, minBib: 4, maxBib: 7 });
+  assert.equal(radio.delivery, "snapshot");
+  assert.equal(calls[1].headers["If-None-Match"], '""');
+  const address = new URL(calls[1].url);
+  assert.equal(address.pathname, "/radioapi.php");
+  assert.equal(address.searchParams.get("code"), "31");
+  assert.equal(address.searchParams.get("minbib"), "4");
+  assert.equal(address.searchParams.get("maxbib"), "7");
+  assert.equal((await adapter.getRadioPassings({ code: -2 })).delivery, "snapshot");
+  assert.deepEqual(calls[2].headers, {});
+  assert.throws(() => source("emma", transport).getRunners(), RetrievalError);
+  assert.throws(() => source("time4o", transport).getLastPassings(), RetrievalError);
+  assert.throws(() => source("time4o", transport).getRadioPassings({ code: 1000 }), RetrievalError);
+});
+
+test("Time4o runners and left-in-forest snapshots re-normalize when metadata changes", async () => {
+  const payload = structuredClone(responses.time4oEntries.body);
+  payload.data[0].status.status = "Active";
+  const classes = normalizer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+  const { transport } = transportWith([
+    json(payload, { ETag: '"runners"' }), unchanged(),
+    json(payload, { ETag: '"radio"' }), unchanged()
+  ]);
+  const adapter = source("time4o", transport);
+  assert.equal((await adapter.getRunners({ classes })).data.runners[0].class, "Fixture Open");
+  const renamed = structuredClone(classes);
+  renamed[0].className = "Renamed";
+  const changed = await adapter.getRunners({ classes: renamed });
+  assert.equal(changed.changed, true);
+  assert.equal(changed.data.runners[0].class, "Renamed");
+  assert.equal((await adapter.getRadioPassings({ code: -2, classes })).data.passings.length, 1);
+  assert.equal((await adapter.getRadioPassings({ code: -2, classes: renamed })).changed, true);
+});
+
+test("Time4o radio applies bib filters even when entries are unchanged", async () => {
+  const payload = structuredClone(responses.time4oEntries.body);
+  payload.data[0].status.status = "Active";
+  const classes = normalizer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+  const bib = normalizer.Time4oEntryListToLiveres(payload, classes).runners[0].bib;
+  const { transport } = transportWith([json(payload, { ETag: '"entries"' }), unchanged()]);
+  const adapter = source("time4o", transport);
+  assert.equal((await adapter.getRadioPassings({ code: -2, classes, minBib: bib, maxBib: bib })).data.passings.length, 1);
+  const filtered = await adapter.getRadioPassings({ code: -2, classes, minBib: bib + 1 });
+  assert.equal(filtered.changed, true);
+  assert.equal(filtered.data.passings.length, 0);
+  assert.throws(() => adapter.getRadioPassings({ code: -2, classes, minBib: 10, maxBib: 2 }), RetrievalError);
+});
+
+test("passing full-body recovery keeps the nonmatching conditional sentinel", async () => {
+  const body = { status: "OK", passings: [], since: "", since_dbid: 0, since_control: 0 };
+  const { transport, calls } = transportWith([unchanged(), json(body)]);
+  assert.equal((await source("liveres", transport).getLastPassings()).changed, true);
+  assert.deepEqual(calls.map(call => call.headers["If-None-Match"]), ['""', '""']);
+});
+
+test("passing cursor caches retain only the latest resource for each stream", async () => {
+  const body = id => ({ status: "OK", passings: [], since: "2026-01-01 10:00:00",
+    since_dbid: id, since_control: 31 });
+  const { transport } = transportWith([json(body(1)), json(body(2)), json(body(3))]);
+  const adapter = source("liveres", transport);
+  let result = await adapter.getLastPassings();
+  result = await adapter.getLastPassings({ cursor: result.cursor });
+  await adapter.getLastPassings({ cursor: result.cursor });
+  assert.equal(transport.snapshots.size, 1);
+});
 
 test("class and club adapters use provider-specific resources and preserve result options", async () => {
   for (const provider of ["liveres", "time4o", "emma"]) {

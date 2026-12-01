@@ -1,5 +1,25 @@
 <?php
 require_once __DIR__ . '/jsonresponse.php';
+function validPassingCursor()
+{
+	$since = $_GET['since'] ?? '';
+	if (!is_string($since))
+		return false;
+	foreach (array('since_dbid', 'since_control') as $key) {
+		if (!isset($_GET[$key])) {
+			if ($since !== '')
+				return false;
+			continue;
+		}
+		if (!is_string($_GET[$key]) || !preg_match('/\A-?(?:0|[1-9][0-9]*)\z/', $_GET[$key]) ||
+			filter_var($_GET[$key], FILTER_VALIDATE_INT) === false || ($since === '' && (int)$_GET[$key] !== 0))
+			return false;
+	}
+	if ($since === '')
+		return true;
+	$date = DateTime::createFromFormat('!Y-m-d H:i:s', $since);
+	return $date !== false && $date->format('Y-m-d H:i:s') === $since;
+}
 if (liveResultsPreflight(array('getradiopassings')))
 	return;
 
@@ -35,25 +55,53 @@ if ($_GET['method'] == 'getradiopassings') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime);
 	$isActive = $currentComp->IsCompActive();
-	$code = $_GET['code'];
+	$code = $_GET['code'] ?? null;
+	$normalizedCode = is_string($code) && preg_match('/\A-?[0-9]+\z/', $code)
+		? (($code[0] === '-' ? '-' : '') . (ltrim(ltrim($code, '-'), '0') ?: '0')) : null;
+	if ($normalizedCode === null || filter_var($normalizedCode, FILTER_VALIDATE_INT) === false) {
+		liveResultsJsonError('Invalid control code');
+		return;
+	}
+	$cursorV2 = isset($_GET['cursor_v2']) && $_GET['cursor_v2'] === '1' && (int)$code !== -2;
+	if ($cursorV2 && !validPassingCursor()) {
+		liveResultsJsonError('Invalid passing cursor');
+		return;
+	}
 	$maxNum = 100;
 
 	if (isset($_GET['last_hash']))
 		$lastUpdate = $_GET['last_hash']; // Use last hash to contain last update time
 	else
 		$lastUpdate = "";
+	if ($cursorV2)
+		$lastUpdate = $_GET['since'] ?? '';
 
-	if (isset($_GET['minbib']))
-		$minBib = $_GET['minbib']; // Use last hash to contain last update time
-	else
-		$minBib = "-99999999";
+	$minBib = null;
+	$maxBib = null;
+	if ($cursorV2 || (int)$code === -2) {
+		foreach (array('minbib', 'maxbib') as $key) {
+			if (array_key_exists($key, $_GET) &&
+				(!is_string($_GET[$key]) || !preg_match('/\A-?(?:0|[1-9][0-9]*)\z/', $_GET[$key]) ||
+					filter_var($_GET[$key], FILTER_VALIDATE_INT) === false)) {
+				liveResultsJsonError('Invalid bib range');
+				return;
+			}
+		}
+		$minBib = isset($_GET['minbib']) ? (int)$_GET['minbib'] : null;
+		$maxBib = isset($_GET['maxbib']) ? (int)$_GET['maxbib'] : null;
+		if ($minBib !== null && $maxBib !== null && $minBib > $maxBib) {
+			liveResultsJsonError('Invalid bib range');
+			return;
+		}
+	}
 
-	if (isset($_GET['maxbib']))
-		$maxBib = $_GET['maxbib']; // Use last hash to contain last update time
-	else
-		$maxBib = "99999999";
-
-	$lastPassings = $currentComp->getRadioPassings($code, $lastUpdate, $maxNum);
+	$sinceDbid = $cursorV2 ? (int)($_GET['since_dbid'] ?? 0) : 0;
+	$sinceControl = $cursorV2 ? (int)($_GET['since_control'] ?? 0) : 0;
+	$lastPassings = $minBib !== null || $maxBib !== null
+		? $currentComp->getRadioPassings($code, $lastUpdate, $maxNum, $sinceDbid, $sinceControl, $cursorV2, $minBib, $maxBib)
+		: ($cursorV2
+		? $currentComp->getRadioPassings($code, $lastUpdate, $maxNum, $sinceDbid, $sinceControl, true)
+		: $currentComp->getRadioPassings($code, $lastUpdate, $maxNum));
 
 	$first = true;
 	$num = 0;
@@ -61,6 +109,9 @@ if ($_GET['method'] == 'getradiopassings') {
 	$firstStarted = false;
 	$lasttime = 0;
 	$changedTime = "";
+	$newSince = $lastUpdate;
+	$newSinceDbid = $sinceDbid;
+	$newSinceControl = $sinceControl;
 	foreach ((array)$lastPassings as $pass) {
 		$num += 1;
 		$age = time() - strtotime($pass['Changed']);
@@ -94,6 +145,15 @@ if ($_GET['method'] == 'getradiopassings') {
 				\"time\": \"" . $pre . formatTime($time, $status, $code, $RunnerStatus) . $post . "\",
 				\"status\" : \"" . $pass['Status'] . "\",
 				\"compName\": \"" . $pass['compName'] . "\"";
+		if ($cursorV2) {
+			$ret .= ", \"cursor_time\": " . json_encode($pass['changedRaw']) . ", \"cursor_dbid\": " . intval($pass['dbid']) . ", \"cursor_control\": " . intval($pass['Control']);
+			$tuple = array($pass['changedRaw'], intval($pass['dbid']), intval($pass['Control']));
+			if ($newSince === '' || $tuple > array($newSince, $newSinceDbid, $newSinceControl)) {
+				$newSince = $tuple[0];
+				$newSinceDbid = $tuple[1];
+				$newSinceControl = $tuple[2];
+			}
+		}
 
 		// Left in forest
 		if ($code == -2) {
@@ -137,11 +197,12 @@ if ($_GET['method'] == 'getradiopassings') {
 		else
 			liveResultsSendJson("{ \"status\": \"OK\", $br\"passings\" : [$br$ret$br],$br \"hash\": \"$hash\", \"rt\": $RT, \"active\": $isActive}");
 	} else {
-		if ($num == 0 && !liveResultsConditionalRequest())
+		if (!$cursorV2 && $num == 0 && !liveResultsConditionalRequest())
 			liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT, \"active\": $isActive}", false);
 		else {
-			$cursor = ($num == 0 ? $lastUpdate : $changedTime);
-			liveResultsSendJson("{ \"status\": \"OK\", $br\"passings\" : [$br$ret$br],$br \"hash\": \"$cursor\", \"rt\": $RT, \"active\": $isActive}");
+			$cursor = $cursorV2 ? $newSince : ($num == 0 ? $lastUpdate : $changedTime);
+			$cursorFields = $cursorV2 ? ", \"since\": " . json_encode($newSince) . ", \"since_dbid\": $newSinceDbid, \"since_control\": $newSinceControl" : "";
+			liveResultsSendJson("{ \"status\": \"OK\", $br\"passings\" : [$br$ret$br],$br \"hash\": \"$cursor\"$cursorFields, \"rt\": $RT, \"active\": $isActive}");
 		}
 	}
 } else {

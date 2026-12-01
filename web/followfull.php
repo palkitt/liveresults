@@ -210,12 +210,12 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.6.0/css/all.min.css">
   <link rel="stylesheet" href="css/style-liveres.css?v=20260830">
   <script src="<?= $DataTablesURL ?>datatables.min.js"></script>
-  <script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-3"></script>
+  <script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-4"></script>
   <script language="javascript" type="text/javascript" src="js/liveresults.common.js?v=20260910"></script>
   <?php if ($isTime4oComp) { ?>
     <script language="javascript" type="text/javascript" src="js/liveresults.time4o.js?v=20260910"></script>
   <?php } ?>
-  <script src="js/liveresults.source.js?v=20261201-3"></script>
+  <script src="js/liveresults.source.js?v=20261201-4"></script>
   <script language="javascript" type="text/javascript" src="js/FileSaver.js"></script>
   <script type="module" src="https://hstrekk.ru-stad.name/hstrekk.js"></script>
   <?php if (SiteConfig::$fathom_site_id) { ?>
@@ -616,7 +616,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
       });
       topBar = false;
       res.autoUpdateLastPassings = false;
-      clearTimeout(res.passingsUpdateTimer);
+      res.stopStream("passings");
     }
 
     function openInNewTab(type) {

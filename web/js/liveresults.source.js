@@ -42,7 +42,8 @@
       this.snapshots = new Map();
     }
 
-    async request({ url, resource, signal, normalize, pollAfterMs = 60000, outgoingEtag = tag => tag, dependency = null }) {
+    async request({ url, resource, signal, normalize, pollAfterMs = 60000, outgoingEtag = tag => tag,
+      dependency = null, fullBodyEtag = null, cacheGroup = null }) {
       const address = new URL(url);
       address.hash = "";
       address.searchParams.sort();
@@ -64,9 +65,10 @@
         for (let attempt = 0; attempt < 2; attempt++) {
           controller.signal.throwIfAborted();
           const tag = attempt === 0 ? cached?.etag : null;
+          const headerTag = tag ? outgoingEtag(tag) : fullBodyEtag;
           const response = await this.fetch(address.href, {
             method: "GET", cache: "no-store", credentials: "omit", signal: controller.signal,
-            headers: tag ? { "If-None-Match": outgoingEtag(tag) } : {}
+            headers: headerTag ? { "If-None-Match": headerTag } : {}
           });
           controller.signal.throwIfAborted();
           if (response.status === 304 && !tag) {
@@ -116,7 +118,14 @@
           if (!Number.isFinite(meta.serverDate))
             meta.serverDate = null;
           controller.signal.throwIfAborted();
-          this.snapshots.set(key, { raw: structuredClone(raw), etag: meta.etag, pollAfterMs: meta.pollAfterMs, dependency });
+          if (cacheGroup !== null) {
+            for (const [otherKey, snapshot] of this.snapshots) {
+              if (otherKey !== key && snapshot.cacheGroup === cacheGroup)
+                this.snapshots.delete(otherKey);
+            }
+          }
+          this.snapshots.set(key, { raw: structuredClone(raw), etag: meta.etag,
+            pollAfterMs: meta.pollAfterMs, dependency, cacheGroup });
           return { changed: response.status !== 304 || cached.dependency !== dependency, data, meta };
         }
       } catch (error) {
@@ -135,7 +144,8 @@
   }
 
   function createSource({ provider, baseUrl, competitionId, language = "en", pollAfterMs = 60000,
-    normalizeTime4oClasses, normalizeTime4oResults, normalizeTime4oClub,
+    radioBaseUrl, normalizeTime4oClasses, normalizeTime4oResults, normalizeTime4oClub, normalizeTime4oRunners,
+    normalizeEmmaPassings,
     transport = new JsonTransport() }) {
     if (!["liveres", "time4o", "emma"].includes(provider))
       throw new Error(`Unsupported results source: ${provider}`);
@@ -303,6 +313,144 @@
       });
     }
 
+    function checkInterval(intervalMs, operation) {
+      if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 0))
+        throw new RetrievalError("Invalid configured polling interval", { ...resource, operation });
+      return intervalMs ?? pollAfterMs;
+    }
+
+    function runnersRequest(operation, { signal, classes, timeZone, intervalMs, dependencyExtra = null } = {}) {
+      const requestResource = { ...resource, operation };
+      if (provider === "emma")
+        throw new RetrievalError("Runner lookup is not supported", requestResource, "unsupported");
+      const metadata = classes === undefined ? undefined : structuredClone(classes);
+      const address = provider === "liveres" ? new URL(url) :
+        new URL(`race/${encodeURIComponent(resource.competitionId)}/entry`, base);
+      if (provider === "liveres")
+        address.searchParams.set("method", "getrunners");
+      return transport.request({
+        url: address.href, resource: requestResource, signal, outgoingEtag,
+        pollAfterMs: checkInterval(intervalMs, operation),
+        dependency: provider === "time4o" ? JSON.stringify([metadata, timeZone, dependencyExtra]) : null,
+        normalize(payload) {
+          if (provider === "liveres") {
+            if (payload.status !== "OK" || !Array.isArray(payload.runners))
+              throw new Error("Expected a successful runners array");
+            return payload;
+          }
+          if (!Array.isArray(payload.data) || !Array.isArray(metadata))
+            throw new Error("Expected Time4o entries and class metadata");
+          if (typeof normalizeTime4oRunners !== "function")
+            throw new Error("Time4o runner normalizer is not loaded");
+          const entries = payload.data.map(entry =>
+            entry && typeof entry.raceClassId === "number" ?
+              { ...entry, raceClassId: String(entry.raceClassId) } : entry);
+          const result = normalizeTime4oRunners({ ...payload, data: entries }, metadata);
+          if (!Array.isArray(result?.runners))
+            throw new Error("Expected normalized runners");
+          return result;
+        }
+      });
+    }
+
+    function addCursor(address, cursor, operation) {
+      address.searchParams.set("cursor_v2", "1");
+      if (cursor === null)
+        return;
+      if (!cursor || typeof cursor.timestamp !== "string" || !cursor.timestamp ||
+        !Number.isSafeInteger(cursor.dbid) || !Number.isSafeInteger(cursor.control))
+        throw new RetrievalError("Invalid passing cursor", { ...resource, operation });
+      address.searchParams.set("since", cursor.timestamp);
+      address.searchParams.set("since_dbid", String(cursor.dbid));
+      address.searchParams.set("since_control", String(cursor.control));
+    }
+
+    function passingCursor(payload, operation) {
+      if (payload.since === "" && Number(payload.since_dbid) === 0 && Number(payload.since_control) === 0)
+        return null;
+      const cursor = { timestamp: payload.since, dbid: Number(payload.since_dbid),
+        control: Number(payload.since_control) };
+      if (typeof cursor.timestamp !== "string" || !cursor.timestamp ||
+        !Number.isSafeInteger(cursor.dbid) || !Number.isSafeInteger(cursor.control))
+        throw new Error(`Invalid ${operation} response cursor`);
+      return cursor;
+    }
+
+    function passingRequest(operation, { signal, cursor = null, code, minBib, maxBib,
+      classes, timeZone, intervalMs } = {}) {
+      const requestResource = { ...resource, operation };
+      const radio = operation === "getRadioPassings";
+      if ((provider === "time4o" && (!radio || Number(code) !== -2)) || (provider === "emma" && radio))
+        throw new RetrievalError("Passing stream is not supported", requestResource, "unsupported");
+      for (const bound of [minBib, maxBib]) {
+        if (bound != null && (!/^-?(?:0|[1-9]\d*)$/.test(String(bound)) || !Number.isSafeInteger(Number(bound))))
+          throw new RetrievalError("Invalid bib range", requestResource);
+      }
+      if (minBib != null && maxBib != null && Number(minBib) > Number(maxBib))
+        throw new RetrievalError("Invalid bib range", requestResource);
+      if (provider === "time4o") {
+        return runnersRequest(operation, { signal, classes, timeZone, intervalMs,
+          dependencyExtra: [minBib ?? null, maxBib ?? null] }).then(result => ({
+          ...result, delivery: "snapshot", cursor: null,
+          data: { ...result.data, passings: result.data.runners.filter(runner =>
+            runner && (runner.status === 9 || runner.status === 10) &&
+            (minBib == null || runner.bib >= Number(minBib)) &&
+            (maxBib == null || runner.bib <= Number(maxBib))) }
+        }));
+      }
+      let address;
+      if (provider === "emma")
+        address = new URL(`${encodeURIComponent(resource.competitionId)}/passings`, base);
+      else if (radio) {
+        if (typeof radioBaseUrl !== "string" || !radioBaseUrl)
+          throw new RetrievalError("Radio API URL is required", requestResource);
+        if (!/^-?\d+$/.test(String(code)))
+          throw new RetrievalError("Invalid radio control", requestResource);
+        address = new URL(radioBaseUrl, globalThis.document?.baseURI);
+        address.searchParams.set("comp", resource.competitionId);
+        address.searchParams.set("lang", language);
+        address.searchParams.set("method", "getradiopassings");
+        address.searchParams.set("code", String(code));
+        if (minBib != null)
+          address.searchParams.set("minbib", String(minBib));
+        if (maxBib != null)
+          address.searchParams.set("maxbib", String(maxBib));
+      } else {
+        address = new URL(url);
+        address.searchParams.set("method", "getlastpassings");
+      }
+      const delta = provider === "liveres" && (!radio || Number(code) !== -2);
+      const cacheGroup = delta ? JSON.stringify([resource, operation, address.href]) : null;
+      if (delta)
+        addCursor(address, cursor, operation);
+      else if (cursor !== null)
+        throw new RetrievalError("Snapshot streams do not accept cursors", requestResource);
+      return transport.request({
+        url: address.href, resource: requestResource, signal,
+        pollAfterMs: checkInterval(intervalMs, operation),
+        fullBodyEtag: delta ? '""' : null,
+        cacheGroup,
+        normalize(payload) {
+          if ((provider === "liveres" && payload.status !== "OK") || !Array.isArray(payload.passings))
+            throw new Error("Expected a successful passings array");
+          if (provider === "emma") {
+            if (typeof normalizeEmmaPassings !== "function")
+              throw new Error("Emma passing normalizer is not loaded");
+            const result = normalizeEmmaPassings(payload);
+            if (!Array.isArray(result?.passings))
+              throw new Error("Expected normalized passings");
+            return result;
+          }
+          if (delta)
+            passingCursor(payload, operation);
+          return payload;
+        }
+      }).then(result => ({
+        ...result, delivery: delta && cursor !== null ? "delta" : "snapshot",
+        cursor: delta ? passingCursor(result.data, operation) : null
+      }));
+    }
+
     return {
       getClasses({ signal } = {}) {
         return transport.request({
@@ -316,6 +464,15 @@
       },
       getClubResults({ clubId, ...options } = {}) {
         return resultsRequest("getClubResults", { ...options, id: clubId });
+      },
+      getRunners(options = {}) {
+        return runnersRequest("getRunners", options);
+      },
+      getLastPassings(options = {}) {
+        return passingRequest("getLastPassings", options);
+      },
+      getRadioPassings(options = {}) {
+        return passingRequest("getRadioPassings", options);
       },
       getClassChanges
     };

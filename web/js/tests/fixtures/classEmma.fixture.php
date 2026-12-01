@@ -73,10 +73,12 @@ class Emma
 		return $this->read(__FUNCTION__, $rows);
 	}
 
-	function getLastPassings($limit, $since, $dbid)
+	function getLastPassings($limit, $since, $dbid, $control = 0, $v2 = false)
 	{
-		$this->read(__FUNCTION__, array($limit, $since, $dbid));
-		return $since === null && !$this->data['deleted'] ? array($this->passing()) : array();
+		$this->read(__FUNCTION__, $v2 ? array($limit, $since, $dbid, $control, true) : array($limit, $since, $dbid));
+		if (!$v2)
+			return $since === null && !$this->data['deleted'] ? array($this->passing()) : array();
+		return $this->passingBatch($limit, $since, $dbid, $control, false);
 	}
 
 	private function passing()
@@ -91,9 +93,37 @@ class Emma
 		);
 	}
 
-	function getRadioPassings($code, $cursor, $limit)
+	private function passingBatch($limit, $since, $dbid, $control, $radio, $minBib = null, $maxBib = null)
 	{
-		$this->read(__FUNCTION__, array($code, $cursor, $limit));
+		$rows = array();
+		if (!$this->data['deleted']) {
+			foreach ($this->data['passings'] ?? array(array()) as $event) {
+				$row = array_merge($this->passing(), $event);
+				if (($minBib !== null && $row['bib'] < $minBib) || ($maxBib !== null && $row['bib'] > $maxBib))
+					continue;
+				$row['changedRaw'] = $event['changedRaw'] ?? $row['Changed'];
+				$row['Changed'] = date('Y-m-d H:i:s', strtotime($row['changedRaw']) + ($this->data['timeDiff'] ?? 0));
+				$timestamp = $radio ? $row['changedRaw'] : $row['Changed'];
+				if ($since === null || $since === '' ||
+					array($timestamp, (int)$row['dbid'], (int)$row['Control']) > array($since, (int)$dbid, (int)$control))
+					$rows[] = $row;
+			}
+		}
+		usort($rows, function ($a, $b) use ($since, $radio) {
+			$left = array($radio ? $a['changedRaw'] : $a['Changed'], (int)$a['dbid'], (int)$a['Control']);
+			$right = array($radio ? $b['changedRaw'] : $b['Changed'], (int)$b['dbid'], (int)$b['Control']);
+			return ($since === null || $since === '') ? ($right <=> $left) : ($left <=> $right);
+		});
+		return array_slice($rows, 0, $limit);
+	}
+
+	function getRadioPassings($code, $cursor, $limit, $dbid = 0, $control = 0, $v2 = false, $minBib = null, $maxBib = null)
+	{
+		$this->read(__FUNCTION__, $v2 ? array($code, $cursor, $limit, $dbid, $control, true) : array($code, $cursor, $limit));
+		if ($v2)
+			return $this->passingBatch($limit, $cursor, $dbid, $control, true, $minBib, $maxBib);
+		if ($code == -2 && ($minBib !== null || $maxBib !== null))
+			return $this->passingBatch(PHP_INT_MAX, null, 0, 0, true, $minBib, $maxBib);
 		return $this->data['deleted'] || ($code != -2 && $cursor === $this->data['timestamp']) ? array() : array($this->passing());
 	}
 

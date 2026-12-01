@@ -2,8 +2,8 @@
 
 ## Status
 
-Steps 1-4 are accepted and committed. Step 5 unifies class and club result
-retrieval and is awaiting review. Runner and passing reads still use their
+Steps 1-5 are accepted and committed. Step 6 migrates runners and passing
+streams and is awaiting review. Other special result views remain on their
 existing paths.
 See the [measured baseline](json-retrieval-baseline.md) for pre-migration behavior.
 
@@ -141,8 +141,7 @@ Emma's names/time fields in its adapter. Do not require unavailable runner IDs.
 - Cached delta responses must not enqueue the same batch again. Revisiting a
   stream starts a snapshot unless its own cursor/queue state is still retained.
 - Empty unchanged deltas preserve the cursor and queue. Cursor changes needed
-  to avoid tied-row/batch-boundary loss are covered in Step 6, not hidden inside
-  the HTTP validator.
+  to avoid tied-row/batch-boundary loss are separate from the HTTP validator.
 
 ## 3. Cache ownership and request lifecycle
 
@@ -241,7 +240,8 @@ it does not reactivate the query-hash shortcut. New clients do not send
 `last_hash` as a cache validator. Existing radio timestamp cursors retain their
 legacy meaning until Step 6 introduces the explicit cursor mapping. The
 precedence rule applies to content-validation hashes only: never discard a
-radio timestamp cursor, which selects the requested batch.
+radio timestamp cursor, which selects the requested batch. Modern clients opt
+into the separate v2 cursor described in section 9.
 
 Legacy empty last-passing deltas and ordinary radio reads retain their
 abbreviated `200` / `"NOT MODIFIED"` JSON without an ETag when no conditional
@@ -285,7 +285,7 @@ No new dependencies are required:
 
 ```powershell
 node --test web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.php.test.js
-npx --no-install eslint web\js\liveresults.source.js web\js\liveresults.js web\js\messages.js web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.php.test.js
+npx --no-install eslint web\js\liveresults.source.js web\js\liveresults.js web\js\liveresults.radio.js web\js\messages.js web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.php.test.js
 php -n -l web\api\jsonresponse.php
 php -n -l web\api\api.php
 php -n -l web\api\radioapi.php
@@ -460,3 +460,48 @@ provider behavior remain deployment checks.
 
 Deploy the updated viewer, source, language templates and page references
 together; the affected viewer pages use version `20261201-3`.
+
+## 9. Live streams (Step 6 review)
+
+The shared source provides runners, last passings and radio passings. Start
+registration uses runners; the message page fetches Time4o classes before
+entries. Time4o left-in-forest is a runners-derived snapshot; other Time4o
+radio controls and last passings, and Emma runners and radio reads, are
+explicitly unsupported. Optional radio bib bounds are inclusive signed
+integers; invalid or reversed bounds are errors. Legacy ordinary radio reads
+without v2 retain their previous unfiltered behavior.
+
+LiveRes incremental clients send `cursor_v2=1` and, after the initial snapshot,
+`since`, `since_dbid` and `since_control`. The timestamp is adjusted event time
+for last passings and raw database time for radio. Initial snapshots are
+newest-first; subsequent bounded batches are oldest-first. The server returns
+the largest tuple in the batch, preserves the supplied tuple for empty batches,
+and includes each event's cursor tuple. V2 empty batches return full JSON even
+without a conditional header; the client still sends the nonmatching sentinel
+for compatibility. Radio `code=-2` remains a snapshot without v2 cursors.
+Legacy clients retain their prior cursor behavior.
+
+An accepted delta is queued once before its cursor advances. Unchanged deltas
+do not replay; radio displays reverse delta batches and retains its latest 40
+rows, while last-passing animations drain the complete accepted queue. Cursor
+cache entries are bounded per stream. Stream polling owns cancellation, retry
+backoff and selection parameters; closing the passing panel aborts its request.
+Runners and registration retain their historical-competition polling behavior.
+
+Cursor ordering assumes unique `(changed, dbid, control)` rows and database
+timestamps representable at second precision. Updates backdated behind an
+already accepted cursor cannot be recovered; this protocol is not a durable
+event log. Validate these assumptions and query performance on an isolated
+representative MySQL dataset before deployment.
+
+The isolated PHP harness exercises pagination, ties, filters, empty and
+conditional responses, and generated SQL with a synthetic data layer. Browser
+smoke checks used actual viewer and DataTables scripts with synthetic radio,
+last-passing and open-start responses, not a live database or hosted provider.
+Hosting-specific CORS, upstream behavior, real SQL and load remain staging
+checks.
+
+Deploy both PHP endpoints and the updated competition data layer before or
+atomically with the source, viewer, radio and message scripts and their page
+references (version `20261201-4`). Roll clients back together if needed; the
+legacy endpoint paths remain available.

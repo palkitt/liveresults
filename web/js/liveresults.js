@@ -66,6 +66,11 @@ var LiveResults;
       this.resultView = null;
       this.resultError = null;
       this.resultFailures = 0;
+      this.streams = {};
+      this.lastPassingsCursor = null;
+      this.lastPassingsInitialized = false;
+      this.radioSelection = null;
+      this.radioCursor = null;
       this.resultRendered = false;
       this.resultNeedsRender = false;
       this.resultStructure = null;
@@ -221,67 +226,126 @@ var LiveResults;
 
     // Update list of runners
     AjaxViewer.prototype.updateRunnerList = function () {
-      var _this = this;
-      if (!this.updateAutomatically)
-        return;
-      var URLextra, headers;
-      if (this.Time4oServer) {
-        URLextra = "race/" + this.competitionId + "/entry";
-        headers = this.lastRunnerListHash ? { 'If-None-Match': this.lastRunnerListHash } : {};
-      }
-      else {
-        URLextra = "?comp=" + this.competitionId + "&method=getrunners&last_hash=" + this.lastRunnerListHash
-        headers = {};
-      }
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: headers,
-        dataType: "json",
-        success: function (data, status, resp) {
-          if (_this.Time4oServer || _this.EmmaServer) {
-            data = data || {};
-            if (resp.status == 200) {
-              var etag = _this._extractEtag(resp);
-              if (etag)
-                _this.lastRunnerListHash = etag;
-              data.status = "OK";
-            }
-            else if (resp.status == 304) {
-              data.status = "NOT MODIFIED";
-            }
-            data.lastchanged = false;
-            data.rt = _this.classUpdateInterval / 1000;
-          }
-          _this.handleUpdateRunnerListResponse(data);
-        },
-        error: function () {
-          _this.runnerListTimer = setTimeout(function () { _this.updateRunnerList(); }, _this.classUpdateInterval);
-        }
-      });
+      if (this.EmmaServer)
+        return Promise.resolve(null);
+      return this.pollStream("runners", this.classUpdateInterval, async signal => {
+        await this.ensureStreamClasses(signal);
+        return this.getResultsSource().getRunners({
+          signal, classes: this.activeClasses, timeZone: this.timeZone, intervalMs: this.classUpdateInterval
+        });
+      }, (result, retryRender) => {
+        if (result.changed || !this.runnerList || retryRender)
+          this.runnerList = result.data;
+      }, () => this.classUpdateInterval);
     };
 
 
-    AjaxViewer.prototype.handleUpdateRunnerListResponse = function (data) {
-      var _this = this;
-      if (data != null && data.status == "OK") {
-        if (this.Time4oServer)
-          data = this.Time4oEntryListToLiveres(data, this.activeClasses);
-        else
-          this.lastRunnerListHash = data.hash;
-        this.runnerList = data;
+    AjaxViewer.prototype.stopStream = function (name) {
+      const state = this.streams[name];
+      if (!state)
+        return;
+      state.generation++;
+      clearTimeout(state.timer);
+      state.timer = null;
+      state.controller?.abort();
+      state.controller = null;
+      state.request = null;
+    };
+
+    AjaxViewer.prototype.ensureStreamClasses = async function (signal) {
+      if (!this.Time4oServer || this.activeClasses)
+        return;
+      if (this.classListRequest)
+        await this.classListRequest;
+      signal.throwIfAborted();
+      if (!this.activeClasses) {
+        const result = await this.getResultsSource().getClasses({ signal });
+        signal.throwIfAborted();
+        this.activeClasses = result.data.classes;
       }
-      this.runnerListTimer = setTimeout(function () { _this.updateRunnerList(); }, this.classUpdateInterval);
-    }
+    };
 
-
+    AjaxViewer.prototype.pollStream = function (name, initialInterval, request, accept, minimumInterval = 0) {
+      if (!this.updateAutomatically || (name === "passings" && !this.autoUpdateLastPassings))
+        return Promise.resolve(null);
+      const state = this.streams[name] || (this.streams[name] = {
+        generation: 0, controller: null, request: null, timer: null, failures: 0,
+        interval: initialInterval, error: null, needsRender: false
+      });
+      state.resume = () => this.pollStream(name, state.interval, request, accept, minimumInterval);
+      if (state.request)
+        return state.request;
+      clearTimeout(state.timer);
+      state.timer = null;
+      const generation = state.generation;
+      const controller = new AbortController();
+      state.controller = controller;
+      let retryAfter = 0;
+      const current = () => state.generation === generation && !controller.signal.aborted;
+      state.request = Promise.resolve().then(() => request(controller.signal)).then(result => {
+        if (!current())
+          return null;
+        const retryRender = state.needsRender;
+        state.needsRender = true;
+        accept(result, retryRender);
+        state.needsRender = false;
+        const minimum = typeof minimumInterval === "function" ? minimumInterval() : minimumInterval;
+        state.interval = result.meta.pollAfterMs > 0 ?
+          Math.max(minimum, result.meta.pollAfterMs) : 0;
+        state.failures = 0;
+        state.error = null;
+        return result;
+      }).catch(error => {
+        if (!current())
+          return null;
+        state.error = error;
+        state.failures++;
+        retryAfter = error.retryAfterMs ?? 0;
+        console.error("Failed to load " + name + ":", error);
+        return null;
+      }).finally(() => {
+        if (!current())
+          return;
+        state.controller = null;
+        state.request = null;
+        const pollsHistorical = name === "runners" ||
+          (name === "radio" && this.radioSelection?.kind === "registration");
+        if (this.updateAutomatically && (name !== "passings" || this.autoUpdateLastPassings) &&
+            (pollsHistorical || this.isCompToday()) && state.interval > 0) {
+          const delay = Math.min(state.interval * 2 ** Math.max(0, state.failures - 1),
+            Math.max(state.interval, 60000));
+          const schedule = remaining => {
+            const wait = Math.min(remaining, 2147483647);
+            state.timer = setTimeout(() => {
+              if (state.generation !== generation)
+                return;
+              if (remaining > wait)
+                schedule(remaining - wait);
+              else {
+                state.timer = null;
+                this.pollStream(name, state.interval, request, accept, minimumInterval);
+              }
+            }, wait);
+          };
+          schedule(Math.max(delay, retryAfter));
+        }
+      });
+      return state.request;
+    };
     // Update the classlist
     AjaxViewer.prototype.getResultsSource = function () {
       if (!this.resultsSource)
         this.resultsSource = LiveResults.createSource({
           provider: this.Time4oServer ? "time4o" : this.EmmaServer ? "emma" : "liveres",
           baseUrl: this.apiURL, competitionId: this.competitionId, language: this.language,
+          radioBaseUrl: this.radioURL,
           pollAfterMs: this.classUpdateInterval,
           normalizeTime4oClasses: this.Time4oClassesToLiveres?.bind(this),
+          normalizeTime4oRunners: this.Time4oEntryListToLiveres?.bind(this),
+          normalizeEmmaPassings: payload => ({ ...payload, status: "OK",
+            passings: payload.passings.map(passing => ({ ...passing, status: 0, runnerName: passing.name,
+              passtime: this.formatTime(passing.wallClock, 0, false, true, true, true),
+              time: this.formatTime(passing.time, 0, this.showTenthOfSecond, true, false) })) }),
           normalizeTime4oResults: this.Time4oResultsToLiveres?.bind(this),
           normalizeTime4oClub: this.Time4oClubResultsToLiveres?.bind(this)
         });
@@ -1615,111 +1679,46 @@ var LiveResults;
 
     //Request data for the last-passings div
     AjaxViewer.prototype.updateLastPassings = function () {
-      var _this = this;
-      var URLextra = "";
-      if (this.updateAutomatically && this.autoUpdateLastPassings && !this.Time4oServer) {
-        var reqHeaders = {};
-        if (this.EmmaServer) {
-          URLextra = this.competitionId + "/passings";
-          reqHeaders = this._ifNoneMatchHeader(this.lastPassingsUpdateEtag);
-        }
-        else {
-          URLextra = "?comp=" + this.competitionId + "&method=getlastpassings&lang=" + this.language;
-          URLextra += "&since=" + encodeURIComponent(this.lastPassingsSince) + "&since_dbid=" + this.lastPassingsSinceDbid;
-        }
-        $.ajax({
-          url: this.apiURL + URLextra,
-          headers: reqHeaders,
-          data: {},
-          dataType: "json",
-          success: function (data, status, resp) { _this.handleUpdateLastPassings(data, status, resp); },
-          error: function () {
-            _this.passingsUpdateTimer = setTimeout(function () { _this.updateLastPassings(); }, _this.updateInterval);
-          }
-        });
-      }
+      if (this.Time4oServer)
+        return Promise.resolve(null);
+      return this.pollStream("passings", this.updateInterval, signal =>
+        this.getResultsSource().getLastPassings({
+          signal, cursor: this.EmmaServer ? null : this.lastPassingsCursor,
+          intervalMs: this.streams.passings?.interval ?? this.updateInterval
+        }), (result, retryRender) => this.handleUpdateLastPassings(result, retryRender), this.EmmaServer ? 10000 : 0);
     };
 
 
     //Handle response for updating the last passings
-    AjaxViewer.prototype.handleUpdateLastPassings = function (data, status, resp) {
-      var _this = this;
-      if (this.EmmaServer) {
-        data = data || {};
-        if (resp && resp.status == 200) {
-          var etag = _this._extractEtag(resp);
-          if (etag)
-            _this.lastPassingsUpdateEtag = etag;
-          data.status = "OK";
-        }
-        else if (resp && resp.status == 304) {
-          data.status = "NOT MODIFIED";
-        }
-        data.rt = _this.updateInterval / 1000;
+    AjaxViewer.prototype.handleUpdateLastPassings = function (result, retryRender = false) {
+      if (!result.changed && this.lastPassingsInitialized &&
+        (result.delivery === "delta" || !retryRender)) {
+        if (this.passingsQueue.length && !this.isAnimatingPassings)
+          this._processPassingsQueue();
+        return;
       }
-      if (data.rt > 0) {
-        var nextInterval = data.rt * 1000;
-        this.updateInterval = (this.EmmaServer ? Math.max(10000, nextInterval) : nextInterval);
+      if (result.delivery === "snapshot") {
+        const container = $("#" + this.lastPassingsDiv);
+        container.html("<div class='passings-inner'></div>");
+        const inner = container.find(".passings-inner")[0];
+        result.data.passings.slice(0, 3).forEach(passing =>
+          inner.insertAdjacentHTML("beforeend", this._buildPassingLineHtml(passing)));
+        this.lastPassingsCursor = result.cursor;
+        this.lastPassingsInitialized = true;
+      } else {
+        this.passingsQueue.push(...result.data.passings);
+        this.lastPassingsCursor = result.cursor;
+        if (!this.isAnimatingPassings)
+          this._processPassingsQueue();
       }
-      if (data != null && data.status == "OK" && data.passings != null) {
-        if (this.EmmaServer) {
-          var emmaContainer = $("#" + _this.lastPassingsDiv);
-          if (!emmaContainer.find(".passings-inner").length)
-            emmaContainer.html("<div class='passings-inner'></div>");
-          var emmaInner = emmaContainer.find(".passings-inner")[0];
-          emmaInner.innerHTML = "";
-          $.each(data.passings, function (key, value) {
-            if (key < 3)
-              emmaInner.insertAdjacentHTML("beforeend", _this._buildPassingLineHtml(value));
-          });
-        } else if (data.since !== undefined) {
-          var isInitial = (_this.lastPassingsSince === "");
-          _this.lastPassingsSince = data.since;
-          _this.lastPassingsSinceDbid = data.since_dbid || 0;
-          if (isInitial) {
-            // Static display for initial load (passings arrive in DESC order)
-            var container = $("#" + _this.lastPassingsDiv);
-            container.html("<div class='passings-inner'></div>");
-            var inner = container.find(".passings-inner")[0];
-            $.each(data.passings, function (key, value) {
-              if (key < 3)
-                inner.insertAdjacentHTML("beforeend", _this._buildPassingLineHtml(value));
-            });
-          } else {
-            // Queue delta passings (arrive in ASC order = oldest first) for animation
-            $.each(data.passings, function (key, value) {
-              _this.passingsQueue.push(value);
-            });
-            // Drop oldest items when backlog exceeds limit so the UI stays current
-            if (_this.passingsQueue.length > 20)
-              _this.passingsQueue.splice(0, _this.passingsQueue.length - 20);
-            if (!_this.isAnimatingPassings)
-              _this._processPassingsQueue();
-          }
-        } else if (data.hash !== _this.lastPassingsUpdateEtag) {
-          // Fallback for servers without 'since' support (e.g. EmmaServer): static refresh on hash change
-          _this.lastPassingsUpdateEtag = data.hash;
-          var container = $("#" + _this.lastPassingsDiv);
-          if (!container.find(".passings-inner").length)
-            container.html("<div class='passings-inner'></div>");
-          var inner = container.find(".passings-inner")[0];
-          inner.innerHTML = "";
-          $.each(data.passings, function (key, value) {
-            if (key < 3)
-              inner.insertAdjacentHTML("beforeend", _this._buildPassingLineHtml(value));
-          });
-        }
-      }
-      if (_this.isCompToday())
-        this.passingsUpdateTimer = setTimeout(function () { _this.updateLastPassings(); }, _this.updateInterval);
     };
 
 
     AjaxViewer.prototype._buildPassingLineHtml = function (value) {
-      var status = this.EmmaServer ? 0 : value["status"];
-      var runnerName = this.EmmaServer ? value.name : value.runnerName;
-      var passtime = this.EmmaServer ? this.formatTime(value["wallClock"], 0, false, true, true, true) : value.passtime;
-      var time = this.EmmaServer ? this.formatTime(value["time"], status, this.showTenthOfSecond, true, false) : value.time;
+      var status = value["status"];
+      var runnerName = value.runnerName;
+      var passtime = value.passtime;
+      var time = value.time;
       if (runnerName.length > this.maxNameLength)
         runnerName = this.nameShort(runnerName);
       var code = value["control"];
@@ -1747,12 +1746,11 @@ var LiveResults;
         _this.isAnimatingPassings = false;
         return;
       }
-      _this.isAnimatingPassings = true;
       // Speed up animation to drain the backlog: normal <4 items, faster <10, fast >=10
       var qLen = _this.passingsQueue.length;
       var animMs = qLen >= 10 ? 80 : qLen >= 4 ? 150 : 400;
       var totalMs = animMs + 100;
-      var passing = _this.passingsQueue.shift();
+      var passing = _this.passingsQueue[0];
       var inner = document.querySelector("#" + _this.lastPassingsDiv + " .passings-inner");
       if (!inner) {
         // Ensure the inner wrapper exists if the container was empty on first delta
@@ -1764,6 +1762,8 @@ var LiveResults;
       inner.style.transition = "none";
       inner.style.transform = "translateY(-1.4em)";
       inner.insertAdjacentHTML("afterbegin", _this._buildPassingLineHtml(passing));
+      _this.passingsQueue.shift();
+      _this.isAnimatingPassings = true;
       requestAnimationFrame(function () {
         requestAnimationFrame(function () {
           inner.style.transition = "transform " + (animMs / 1000).toFixed(2) + "s ease";
@@ -1777,6 +1777,7 @@ var LiveResults;
           inner.removeChild(lines[i]);
         inner.style.transition = "none";
         inner.style.transform = "";
+        _this.isAnimatingPassings = false;
         _this._processPassingsQueue();
       }, totalMs);
     };
@@ -3664,6 +3665,8 @@ var LiveResults;
       if (this.updateAutomatically) {
         $("#" + this.setAutomaticUpdateText).html("<b>" + this.resources["_AUTOUPDATE"] + ":</b> " + this.resources["_ON"] + " | <a href=\"javascript:LiveResults.Instance.setAutomaticUpdate(false);\">" + this.resources["_OFF"] + "</a>");
         this.updateLastPassings();
+        this.streams.runners?.resume();
+        this.streams.radio?.resume();
         this.updateClassList();
         if (this.pendingNavigation)
           this.pendingNavigation();
@@ -3679,6 +3682,8 @@ var LiveResults;
         clearTimeout(this.resUpdateTimeout);
         clearTimeout(this.passingsUpdateTimer);
         clearTimeout(this.radioPassingsUpdateTimer);
+        for (const name of Object.keys(this.streams))
+          this.stopStream(name);
         clearTimeout(this.classUpdateTimer);
         this.classUpdateTimer = null;
         this.classListController?.abort();

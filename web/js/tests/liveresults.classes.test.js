@@ -25,6 +25,7 @@ function setup(sequence, provider = "liveres", messages = false,
       html(value) { element.value = value; element.writes++; return chain; },
       text(value) { element.value = value; element.writes++; return chain; },
       removeClass() { return chain; }, addClass() { return chain; }, show() { return chain; },
+      hasClass() { return false; },
       attr(name, value) { element.attrs = { ...element.attrs, [name]: value }; return chain; },
       removeAttr() { return chain; },
       find() { return chain; }, scrollLeft() { return 0; }, scrollTop() { return 0; }
@@ -32,6 +33,8 @@ function setup(sequence, provider = "liveres", messages = false,
     return chain;
   }
   $.ajax = options => { ajaxCalls.push(options); };
+  $.each = (items, fn) => items.forEach((item, index) => fn(index, item));
+  $.extend = (deep, target, source) => structuredClone(source);
   const context = vm.createContext({
     document, location: { hash }, navigator: { userAgent: "Test", platform: "Test" }, $, URL, Response,
     DataTable: { isDataTable: () => false },
@@ -49,7 +52,7 @@ function setup(sequence, provider = "liveres", messages = false,
   });
   context.window = context;
   for (const file of [messages ? "messages.js" : "liveresults.js", "liveresults.common.js",
-    "liveresults.time4o.js", "liveresults.source.js"])
+    "liveresults.time4o.js", "liveresults.source.js", ...(messages ? [] : ["liveresults.radio.js"])])
     vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), context, { filename: file });
   const viewer = messages ? new context.Messages.AjaxViewer(false, 1, "fixture-event") :
     new context.LiveResults.AjaxViewer(local, competitionId, "en", "classes", "", "", "",
@@ -183,6 +186,174 @@ test("message-page classes use the same Time4o adapter before the existing runne
   assert.equal(viewer.activeClasses[0].className, "Fixture Open");
   assert.equal(calls[1].headers["If-None-Match"], "classes");
   assert.equal(runnerCalls, 2);
+});
+
+test("message-page runners use conditional requests and re-normalize changed classes", async () => {
+  const renamed = structuredClone(responses.time4oClasses.body);
+  renamed.data[0].name = "Renamed";
+  const { viewer, calls, timers, errors } = setup([
+    Response.json(responses.time4oClasses.body, { headers: { ETag: '"classes"' } }),
+    Response.json(responses.time4oEntries.body, { headers: { ETag: '"entries"' } }),
+    Response.json(renamed, { headers: { ETag: '"classes2"' } }),
+    new Response(null, { status: 304, headers: { "X-LiveResults-Poll-After": "0" } })
+  ], "time4o", true);
+  await viewer.updateClassList();
+  assert.equal(viewer.runnerList.values().next().value.class, "Fixture Open");
+  await viewer.updateClassList();
+  assert.equal(viewer.runnerList.values().next().value.class, "Renamed");
+  assert.equal(calls[3].headers["If-None-Match"], "entries");
+  assert.equal(errors.length, 0);
+  assert.equal([...timers.values()].filter(timer => timer.delay === 30000).length, 0);
+});
+
+test("message-page runner failures retain data and respect Retry-After", async () => {
+  const { viewer, timers, errors } = setup([
+    Response.json(responses.time4oClasses.body),
+    Response.json(responses.time4oEntries.body, { headers: { ETag: '"entries"' } }),
+    Response.json(responses.time4oClasses.body),
+    new Response("Unavailable", { status: 503, headers: { "Retry-After": "90" } })
+  ], "time4o", true);
+  await viewer.updateClassList();
+  const previous = viewer.runnerList;
+  await viewer.updateClassList();
+  assert.equal(viewer.runnerList, previous);
+  assert.equal(viewer.runnerListError.httpStatus, 503);
+  assert.equal([...timers.values()].find(timer => timer.delay === 90000).delay, 90000);
+  assert.equal(errors.length, 1);
+});
+
+test("last-passing deltas are queued once and a failed animation retains the accepted event", async () => {
+  const { viewer, errors } = setup([]);
+  const cursor = { timestamp: "2026-01-01 10:00:00", dbid: 1, control: 31 };
+  viewer.lastPassingsInitialized = true;
+  viewer._processPassingsQueue = () => { throw new Error("Cannot render"); };
+  const batch = { changed: true, delivery: "delta", cursor, data: { passings: [{ runnerName: "A" }] } };
+  assert.throws(() => viewer.handleUpdateLastPassings(batch), /Cannot render/);
+  assert.equal(viewer.lastPassingsCursor, cursor);
+  assert.equal(viewer.passingsQueue.length, 1);
+  viewer._processPassingsQueue = () => {};
+  viewer.handleUpdateLastPassings({ ...batch, changed: false }, true);
+  assert.equal(viewer.passingsQueue.length, 1);
+  viewer.isAnimatingPassings = true;
+  viewer.handleUpdateLastPassings({ ...batch, data: { passings: Array.from({ length: 30 }, () => ({})) } });
+  assert.equal(viewer.passingsQueue.length, 31, "Accepted backlog must not be truncated");
+  assert.equal(errors.length, 0);
+});
+
+test("closing the passing stream aborts a late response without committing its cursor", async () => {
+  const { viewer } = setup([]);
+  let release;
+  viewer.resultsSource = { getLastPassings: () => new Promise(resolve => { release = resolve; }) };
+  const request = viewer.updateLastPassings();
+  await Promise.resolve();
+  viewer.autoUpdateLastPassings = false;
+  viewer.stopStream("passings");
+  release({ changed: true, delivery: "delta", cursor: { timestamp: "2026-01-01 10:00:00", dbid: 1, control: 31 },
+    data: { passings: [{ runnerName: "Late" }] }, meta: { pollAfterMs: 1000 } });
+  await request;
+  assert.equal(viewer.lastPassingsCursor, null);
+  assert.equal(viewer.passingsQueue.length, 0);
+});
+
+test("radio retries preserve control, bib filters and registration mode", async () => {
+  const { viewer, timers, errors } = setup([]);
+  const calls = [];
+  viewer.resultsSource = {
+    getRadioPassings: async options => {
+      calls.push(options);
+      if (calls.length === 1)
+        throw new Error("Network failure");
+      return { changed: true, delivery: "snapshot", cursor: null,
+        data: { passings: [] }, meta: { pollAfterMs: 1000, receivedAt: 1 } };
+    },
+    getRunners: async options => {
+      calls.push(options);
+      return { changed: true, data: { runners: [] }, meta: { pollAfterMs: 1000, receivedAt: 1 } };
+    }
+  };
+  viewer.handleUpdateRadioPassings = () => {};
+  let openStart;
+  viewer.handleUpdateStartRegistration = (data, time, open) => { openStart = open; };
+  await viewer.updateRadioPassings(42, 10, 20);
+  assert.equal(errors.length, 1);
+  const [id, timer] = [...timers][0];
+  timers.delete(id);
+  timer.fn();
+  await viewer.streams.radio.request;
+  assert.deepEqual(calls.map(call => [call.code, call.minBib, call.maxBib]), [[42, 10, 20], [42, 10, 20]]);
+  await viewer.updateStartRegistration(true);
+  await viewer.updateStartRegistration();
+  assert.equal(openStart, true);
+  assert.equal(viewer.radioSelection.openStart, true);
+  assert.equal(timers.size, 1);
+  await viewer.updateRadioPassings(42, 10, 20);
+  await viewer.updateRadioPassings(undefined, null, null);
+  assert.equal(viewer.radioSelection.minBib, null);
+  assert.equal(viewer.radioSelection.maxBib, null);
+});
+
+test("pause and resume cancel stale runner responses and restart the selected stream", async () => {
+  const { viewer, timers } = setup([]);
+  let release;
+  let count = 0;
+  viewer.resultsSource = { getRunners: () => {
+    count++;
+    if (count === 1)
+      return new Promise(resolve => { release = resolve; });
+    return Promise.resolve({ changed: true, data: { runners: [{ name: "Current" }] },
+      meta: { pollAfterMs: 1000 } });
+  } };
+  viewer.updateLastPassings = () => {};
+  viewer.updateClassList = () => {};
+  viewer.checkForClassUpdate = () => {};
+  const old = viewer.updateRunnerList();
+  await Promise.resolve();
+  await Promise.resolve();
+  viewer.setAutomaticUpdate(false);
+  viewer.setAutomaticUpdate(true);
+  const current = viewer.streams.runners.request;
+  release({ changed: true, data: { runners: [{ name: "Stale" }] }, meta: { pollAfterMs: 1000 } });
+  await Promise.all([old, current]);
+  assert.equal(viewer.runnerList.runners[0].name, "Current");
+  assert.equal(count, 2);
+  assert.equal([...timers.values()][0].delay, viewer.classUpdateInterval);
+});
+
+test("historical registration and runner lists continue polling, unlike passing streams", async () => {
+  const { viewer, timers } = setup([]);
+  viewer.isCompToday = () => false;
+  viewer.resultsSource = { getRunners: async () => ({
+    changed: true, data: { runners: [] }, meta: { pollAfterMs: 1000, receivedAt: 1 }
+  }) };
+  viewer.handleUpdateStartRegistration = () => {};
+  await viewer.updateRunnerList();
+  await viewer.updateStartRegistration(true);
+  assert.equal(timers.size, 2);
+  viewer.stopStream("runners");
+  viewer.stopStream("radio");
+  await viewer.pollStream("passings", 1000, async () => ({
+    meta: { pollAfterMs: 1000 }
+  }), () => {});
+  assert.equal(timers.size, 0);
+});
+
+test("radio snapshot and deltas preserve newest-first order and empty deltas", () => {
+  const { viewer, context, elements } = setup([]);
+  context.scrollTo = () => {};
+  viewer.filterTable = () => {};
+  viewer.animateTable = () => {};
+  const rows = { add: () => ({ draw() {} }) };
+  viewer.currentTable = { data: () => ({ toArray: () => [] }), clear() {}, rows };
+  const passing = name => ({ name, passtime: "10:00:00", status: 0, rank: 0, DT_RowClass: "" });
+  viewer.radioData = [];
+  viewer.handleUpdateRadioPassings({ status: "OK", passings: [passing("Old")] }, 1, 31, "snapshot", null);
+  viewer.handleUpdateRadioPassings({ status: "OK", passings: [passing("Middle"), passing("New")] },
+    1, 31, "delta", null);
+  viewer.handleUpdateRadioPassings({ status: "OK", passings: [] }, 1, 31, "delta", null);
+  assert.deepEqual(Array.from(viewer.radioData, item => item.name), ["New", "Middle", "Old"]);
+  viewer.handleUpdateRadioPassings({ status: "OK", passings: [] }, 1, -2, "snapshot", null);
+  assert.equal(viewer.radioData.length, 0);
+  assert.equal(elements.get("#numberOfRunners").value, 0);
 });
 
 test("initial and polling club URLs use the correct provider endpoint on localhost and remotely", async () => {

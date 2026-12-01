@@ -1,5 +1,25 @@
 <?php
 require_once __DIR__ . '/jsonresponse.php';
+function validPassingCursor()
+{
+	$since = $_GET['since'] ?? '';
+	if (!is_string($since))
+		return false;
+	foreach (array('since_dbid', 'since_control') as $key) {
+		if (!isset($_GET[$key])) {
+			if ($since !== '')
+				return false;
+			continue;
+		}
+		if (!is_string($_GET[$key]) || !preg_match('/\A-?(?:0|[1-9][0-9]*)\z/', $_GET[$key]) ||
+			filter_var($_GET[$key], FILTER_VALIDATE_INT) === false || ($since === '' && (int)$_GET[$key] !== 0))
+			return false;
+	}
+	if ($since === '')
+		return true;
+	$date = DateTime::createFromFormat('!Y-m-d H:i:s', $since);
+	return $date !== false && $date->format('Y-m-d H:i:s') === $since;
+}
 $jsonReadMethods = array(
 	'getlastpassings', 'getclasses', 'getclubresults', 'getsplitcontrols',
 	'getclassresults', 'getrelayresults', 'getclasscoursesplits', 'getrunners',
@@ -125,6 +145,11 @@ if ($_GET['method'] == 'getcompetitions') {
 } elseif ($_GET['method'] == 'getlastpassings') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime);
+	$cursorV2 = isset($_GET['cursor_v2']) && $_GET['cursor_v2'] === '1';
+	if ($cursorV2 && !validPassingCursor()) {
+		liveResultsJsonError('Invalid passing cursor');
+		return;
+	}
 	$since = (isset($_GET['since']) && strlen($_GET['since']) > 0) ? $_GET['since'] : null;
 	// Validate $since to prevent SQL injection: accept only valid datetime strings
 	if ($since !== null && strtotime($since) === false)
@@ -132,15 +157,19 @@ if ($_GET['method'] == 'getcompetitions') {
 	if ($since !== null)
 		$since = mysqli_real_escape_string($currentComp->m_Conn, $since);
 	$sinceDbid = isset($_GET['since_dbid']) ? intval($_GET['since_dbid']) : 0;
+	$sinceControl = isset($_GET['since_control']) ? intval($_GET['since_control']) : 0;
 	$isDelta = ($since !== null);
-	$lastPassings = $currentComp->getLastPassings($isDelta ? 20 : 3, $isDelta ? $since : null, $sinceDbid);
-	if ($isDelta && count($lastPassings) === 0 && !liveResultsConditionalRequest()) {
+	$lastPassings = $cursorV2
+		? $currentComp->getLastPassings($isDelta ? 20 : 3, $since, $sinceDbid, $sinceControl, true)
+		: $currentComp->getLastPassings($isDelta ? 20 : 3, $isDelta ? $since : null, $sinceDbid);
+	if (!$cursorV2 && $isDelta && count($lastPassings) === 0 && !liveResultsConditionalRequest()) {
 		liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT}", false);
 	} else {
 		$first = true;
 		$ret = "";
 		$newSince = $since ?? "";
 		$newSinceDbid = $sinceDbid;
+		$newSinceControl = $sinceControl;
 		foreach ((array)$lastPassings as $pass) {
 			if (!$first)
 				$ret .= ",$br";
@@ -152,17 +181,25 @@ if ($_GET['method'] == 'getcompetitions') {
 					\"controlName\" : \"" . $pass['pname'] . "\",
 					\"status\" : " . $pass['Status'] . ", 
 					\"place\": " . $pass['place'] . ",
-					\"time\": \"" . formatTime($pass['Time'], $pass['Status'], $RunnerStatus) . "\" }";
+					\"time\": \"" . formatTime($pass['Time'], $pass['Status'], $RunnerStatus) . "\"";
+			if ($cursorV2)
+				$ret .= ", \"cursor_time\": " . json_encode($pass['Changed']) . ", \"cursor_dbid\": " . intval($pass['dbid']) . ", \"cursor_control\": " . intval($pass['Control']);
+			$ret .= " }";
 			// Advance cursor to the lexicographically largest (changed, dbid) in the result set
 			$passTs = strtotime($pass['Changed']);
 			$curTs  = strtotime($newSince);
-			if ($passTs > $curTs || ($passTs === $curTs && intval($pass['dbid']) > $newSinceDbid)) {
+			$advance = $cursorV2
+				? ($newSince === '' || array($pass['Changed'], intval($pass['dbid']), intval($pass['Control'])) > array($newSince, $newSinceDbid, $newSinceControl))
+				: ($passTs > $curTs || ($passTs === $curTs && intval($pass['dbid']) > $newSinceDbid));
+			if ($advance) {
 				$newSince    = $pass['Changed'];
 				$newSinceDbid = intval($pass['dbid']);
+				$newSinceControl = intval($pass['Control']);
 			}
 			$first = false;
 		}
-		liveResultsSendJson("{ \"status\": \"OK\",$br \"passings\": [$br$ret$br],$br \"since\": \"" . $newSince . "\", \"since_dbid\": $newSinceDbid, \"rt\": $RT}");
+		$controlField = $cursorV2 ? ", \"since_control\": $newSinceControl" : "";
+		liveResultsSendJson("{ \"status\": \"OK\",$br \"passings\": [$br$ret$br],$br \"since\": \"" . $newSince . "\", \"since_dbid\": $newSinceDbid$controlField, \"rt\": $RT}");
 	}
 } elseif ($_GET['method'] == 'getclasses') {
 	$currentComp = new Emma($_GET['comp']);

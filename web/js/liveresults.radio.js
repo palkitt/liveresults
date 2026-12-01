@@ -5,58 +5,74 @@
   let AjaxViewer = LiveResults.AjaxViewer;
 
   // Request data for the last radio passings div
-  AjaxViewer.prototype.updateRadioPassings = function (code = -2) {
-    var _this = this;
-    clearTimeout(this.radioPassingsUpdateTimer);
-    if (!this.updateAutomatically)
+  AjaxViewer.prototype.selectRadioStream = function (selection) {
+    if (JSON.stringify(this.radioSelection) === JSON.stringify(selection))
       return;
-    var URL, headers;
-    if (this.Time4oServer) {
-      URL = this.apiURL + "race/" + this.Time4oId + "/entry";
-      headers = this.lastRadioPassingsUpdateHash ? { 'If-None-Match': this.lastRadioPassingsUpdateHash } : {};
+    this.stopStream("radio");
+    delete this.streams.radio;
+    this.radioSelection = selection;
+    this.radioCursor = null;
+    this.radioData = null;
+    clearTimeout(this.updateStartRegistrationTimer);
+    if (this.currentTable != null) {
+      this.currentTable.destroy();
+      this.currentTable = null;
+      $('#' + this.radioPassingsDiv).html('');
     }
-    else {
-      URL = this.radioURL + "?comp=" + this.competitionId + "&method=getradiopassings&code=" + code +
-        "&lang=" + this.language + "&last_hash=" + this.lastRadioPassingsUpdateHash;
-      headers = {};
-    }
-    $.ajax({
-      url: URL,
-      headers: headers,
-      dataType: "json",
-      success: function (data, status, resp) {
-        var expTime = new Date();
-        if (_this.Time4oServer) {
-          expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.radioUpdateInterval;
-          if (resp.status == 200) {
-            _this.lastRadioPassingsUpdateHash = resp.getResponseHeader("etag").slice(1, -1);
-            data.status = "OK";
-          }
-          else
-            data = { status: "NOT MODIFIED" };
-          data.rt = _this.radioUpdateInterval / 1000;
-        }
-        else
-          expTime.setTime(new Date(resp.getResponseHeader("expires")).getTime());
-        _this.handleUpdateRadioPassings(data, expTime, code);
-      },
-      error: function () {
-        _this.radioPassingsUpdateTimer = setTimeout(function () { _this.updateRadioPassings(); }, _this.radioUpdateInterval);
-      }
+  };
+
+  AjaxViewer.prototype.updateRadioPassings = function (code, minBib, maxBib) {
+    const previous = this.radioSelection?.kind === "passings" ? this.radioSelection : {};
+    const selection = { kind: "passings", code: code ?? previous.code ?? -2,
+      minBib: minBib === undefined ? previous.minBib ?? null : minBib,
+      maxBib: maxBib === undefined ? previous.maxBib ?? null : maxBib };
+    this.selectRadioStream(selection);
+    return this.pollStream("radio", this.radioUpdateInterval, async signal => {
+      await this.ensureStreamClasses(signal);
+      return this.getResultsSource().getRadioPassings({
+        signal, code: selection.code, minBib: selection.minBib, maxBib: selection.maxBib,
+        cursor: this.radioCursor, classes: this.activeClasses, timeZone: this.timeZone,
+        intervalMs: this.streams.radio.interval
+      });
+    }, (result, retryRender) => {
+      this.radioUpdateInterval = result.meta.pollAfterMs;
+      const data = { ...result.data,
+        status: result.changed || (result.delivery === "snapshot" && (retryRender || this.radioData === null)) ?
+          "OK" : "NOT MODIFIED" };
+      this.handleUpdateRadioPassings(data, result.meta.receivedAt, selection.code, result.delivery, result.cursor, retryRender);
     });
   };
 
 
   // Handle response for updating the last radio passings
-  AjaxViewer.prototype.handleUpdateRadioPassings = function (data, expTime, code) {
+  AjaxViewer.prototype.handleUpdateRadioPassings = function (data, expTime, code, delivery, cursor, retryRender = false) {
     var _this = this;
-    if (data.rt != undefined && data.rt > 0)
-      this.radioUpdateInterval = data.rt * 1000;
+    const maxLines = 40;
+    var leftInForest = (code == -2);
+    var updated = retryRender;
+
+    if (data.status == "OK") {
+      if (this.Time4oServer)
+        data.passings.sort(this.sortLeftInForest);
+      if (data.passings != null) {
+        if (delivery === "snapshot" || this.radioData == null) {
+          this.radioData = data.passings;
+          updated = true;
+        } else if (data.passings.length) {
+          Array.prototype.unshift.apply(this.radioData, data.passings.slice().reverse());
+          while (this.radioData.length > maxLines)
+            this.radioData.pop();
+          updated = true;
+        }
+        this.radioCursor = cursor;
+      }
+      if (leftInForest && this.radioData != null)
+        $('#numberOfRunners').html(this.radioData.length);
+    }
+
     $('#updateinterval').html(this.radioUpdateInterval / 1000);
     if (expTime) {
-      var lastUpdate = new Date();
-      lastUpdate.setTime(expTime - this.radioUpdateInterval + 1000);
-      $('#lastupdate').html(new Date(lastUpdate).toLocaleTimeString());
+      $('#lastupdate').html(new Date(expTime).toLocaleTimeString());
     }
 
     // Make live blinker pulsing
@@ -67,37 +83,6 @@
         $('#liveIndicator').html('<span class="liveClient" id="liveIndicator">◉</span>');
       if (!data.active && !$('#liveIndicator').find('span').hasClass('notLiveClient'))
         $('#liveIndicator').html('<span class="notLiveClient" id="liveIndicator">◉</span>');
-    }
-
-    const maxLines = 40;
-    var leftInForest = (code == -2);
-    var updated = false;
-
-    // Insert data from query            
-    if (data != null && data.status == "OK") {
-      if (this.Time4oServer) {
-        data = this.Time4oEntryListToLiveres(data, this.activeClasses);
-        // Left in forest type
-        data.passings = Array.isArray(data.runners) ? data.runners.filter(function (runner) {
-          return runner != null && (runner.status == 9 || runner.status == 10);
-        }) : [];
-        data.passings.sort(this.sortLeftInForest);
-      }
-      else
-        this.lastRadioPassingsUpdateHash = data.hash;
-      updated = true;
-      if (data.passings != null) {
-        if (leftInForest || this.radioData == null || data.passings.length == 0)
-          this.radioData = data.passings;
-        else {
-          Array.prototype.unshift.apply(this.radioData, data.passings);
-          while (this.radioData.length > maxLines)
-            this.radioData.pop();
-        }
-      }
-      if (leftInForest && this.radioData != null && this.radioData.length > 0) {
-        $('#numberOfRunners').html(this.radioData.length);
-      }
     }
 
     // Modify data-table
@@ -295,9 +280,7 @@
         });
       }
     }
-    if (this.isCompToday())
-      this.radioPassingsUpdateTimer = setTimeout(function () { _this.updateRadioPassings(code); }, this.radioUpdateInterval);
-    else
+    if (!this.isCompToday())
       $('#liveIndicator').html('<span class="notLiveClient" id="liveIndicator">◉</span>');
   };
 
@@ -322,42 +305,18 @@
 
 
   AjaxViewer.prototype.updateStartRegistration = function (openStart) {
-    var _this = this;
-    clearTimeout(this.radioPassingsUpdateTimer);
-    if (!this.updateAutomatically)
-      return;
-    var URLextra, headers;
-    if (this.Time4oServer) {
-      URLextra = "race/" + this.Time4oId + "/entry";
-      headers = this.lastRadioPassingsUpdateHash ? { 'If-None-Match': this.lastRadioPassingsUpdateHash } : {};
-    }
-    else {
-      URLextra = "?comp=" + this.competitionId + "&method=getrunners&last_hash=" + this.lastRadioPassingsUpdateHash
-      headers = {};
-    }
-    $.ajax({
-      url: this.apiURL + URLextra,
-      headers: headers,
-      dataType: "json",
-      success: function (data, status, resp) {
-        var expTime = false;
-        if (_this.Time4oServer) {
-          expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.radioUpdateInterval;
-          if (resp.status == 200) {
-            _this.lastRadioPassingsUpdateHash = resp.getResponseHeader("etag").slice(1, -1);
-            data.status = "OK";
-          }
-          else
-            data = { status: "NOT MODIFIED" };
-          data.rt = _this.radioUpdateInterval / 1000;
-        }
-        else
-          expTime = new Date(resp.getResponseHeader("expires")).getTime();
-        _this.handleUpdateStartRegistration(data, expTime, openStart);
-      },
-      error: function () {
-        _this.radioPassingsUpdateTimer = setTimeout(function () { _this.updateStartRegistration(); }, _this.radioUpdateInterval);
-      }
+    const previous = this.radioSelection?.kind === "registration" ? this.radioSelection : {};
+    const selection = { kind: "registration", openStart: openStart ?? previous.openStart ?? false };
+    this.selectRadioStream(selection);
+    return this.pollStream("radio", this.radioUpdateInterval, async signal => {
+      await this.ensureStreamClasses(signal);
+      return this.getResultsSource().getRunners({
+        signal, classes: this.activeClasses, timeZone: this.timeZone, intervalMs: this.streams.radio.interval
+      });
+    }, (result, retryRender) => {
+      this.radioUpdateInterval = result.meta.pollAfterMs;
+      const data = { ...result.data, status: result.changed || retryRender || !this.radioData ? "OK" : "NOT MODIFIED" };
+      this.handleUpdateStartRegistration(data, result.meta.receivedAt, selection.openStart);
     });
   };
 
@@ -365,13 +324,9 @@
   // Handle response for updating the start registration
   AjaxViewer.prototype.handleUpdateStartRegistration = function (data, expTime, openStart) {
     var _this = this;
-    if (data.rt != undefined && data.rt > 0)
-      this.radioUpdateInterval = data.rt * 1000;
     $('#updateinterval').html(this.radioUpdateInterval / 1000);
     if (expTime) {
-      var lastUpdate = new Date();
-      lastUpdate.setTime(expTime - this.radioUpdateInterval + 1000);
-      $('#lastupdate').html(new Date(lastUpdate).toLocaleTimeString());
+      $('#lastupdate').html(new Date(expTime).toLocaleTimeString());
     }
 
     // Make live blinker pulsing
@@ -387,11 +342,6 @@
     // Insert data from query            
     if (data != null && data.status == "OK") {
       clearTimeout(this.updateStartRegistrationTimer);
-      if (this.Time4oServer)
-        data = this.Time4oEntryListToLiveres(data, this.activeClasses);
-      else
-        this.lastRadioPassingsUpdateHash = data.hash;
-
       var runners = Array.isArray(data.runners) ? data.runners.filter(function (runner) {
         return runner != null;
       }) : [];
@@ -542,7 +492,6 @@
       }
       this.filterStartRegistration(openStart);
     };
-    this.radioPassingsUpdateTimer = setTimeout(function () { _this.updateStartRegistration(openStart); }, this.radioUpdateInterval);
   };
 
 

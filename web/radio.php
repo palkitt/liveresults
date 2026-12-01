@@ -49,13 +49,13 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 
   <script src="<?= $DataTablesURL ?>datatables.min.js"></script>
   <script language="javascript" type="text/javascript" src="js/jquery.prompt.js"></script>
-  <script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-3"></script>
+  <script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-4"></script>
   <script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
-  <script language="javascript" type="text/javascript" src="js/liveresults.radio.js"></script>
+  <script language="javascript" type="text/javascript" src="js/liveresults.radio.js?v=20261201-4"></script>
   <?php if ($isTime4oComp) { ?>
     <script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
   <?php } ?>
-  <script src="js/liveresults.source.js?v=20261201-3"></script>
+  <script src="js/liveresults.source.js?v=20261201-4"></script>
   <script language="javascript" type="text/javascript">
     let wakeLock = null;
     async function enableNoSleep() {
@@ -192,10 +192,8 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
           updateClock();
         }, 1000);
 
-      var delay = 0;
       if (<?= $isTime4oComp ?>) {
         res.updateClassList();
-        var delay = 500;
       }
 
       if (<?= $_GET['code'] ?> == 0) {
@@ -207,14 +205,10 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
         if (maxBib != null)
           document.getElementById("maxBib").value = maxBib;
 
-        setTimeout(function() {
-          res.updateStartRegistration(<?= (isset($_GET['openstart']) ? 1 : 0) ?>);
-        }, delay);
+        res.updateStartRegistration(<?= (isset($_GET['openstart']) ? 1 : 0) ?>);
 
       } else {
-        setTimeout(function() {
-          res.updateRadioPassings(<?= $_GET['code'] ?>);
-        }, delay);
+        res.updateRadioPassings(<?= $_GET['code'] ?>);
       }
 
       $('#filterText').on('keyup', function() {

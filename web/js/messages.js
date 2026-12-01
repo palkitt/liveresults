@@ -15,6 +15,9 @@ var Messages;
       this.lastMessagesUpdateHash = "";
       this.runnerListUpdateInterval = 30000;
       this.runnerListTimer = null;
+      this.runnerListRequest = null;
+      this.runnerListFailures = 0;
+      this.runnerListError = null;
       this.lastRunnerListHash = "";
       this.classesSource = null;
       this.runnerStatus = [];
@@ -419,51 +422,64 @@ var Messages;
 
 
     AjaxViewer.prototype.updateClassList = function () {
-      var _this = this;
+      if (this.runnerListRequest)
+        return this.runnerListRequest;
       clearTimeout(this.runnerListTimer);
       if (!this.classesSource)
         this.classesSource = Messages.createSource({
           provider: "time4o", baseUrl: this.Time4oApiURL, competitionId: this.time4oid,
           pollAfterMs: this.runnerListUpdateInterval,
-          normalizeTime4oClasses: this.Time4oClassesToLiveres.bind(this)
+          normalizeTime4oClasses: this.Time4oClassesToLiveres.bind(this),
+          normalizeTime4oRunners: this.Time4oEntryListToLiveres.bind(this)
         });
-      return this.classesSource.getClasses().then(result => {
+      let retryAfter = 0;
+      this.runnerListRequest = this.classesSource.getClasses().then(async result => {
         this.activeClasses = result.data.classes;
-        this.updateRunnerList();
+        await this.updateRunnerList();
+        this.runnerListFailures = 0;
+        this.runnerListError = null;
         return result;
       }).catch(error => {
-        console.error("Failed to load competition classes:", error);
-        _this.runnerListTimer = setTimeout(function () { _this.updateClassList(); }, _this.runnerListUpdateInterval);
+        this.runnerListFailures++;
+        this.runnerListError = error;
+        retryAfter = error.retryAfterMs ?? 0;
+        console.error("Failed to load competition runners or classes:", error);
         return null;
+      }).finally(() => {
+        this.runnerListRequest = null;
+        if (this.runnerListUpdateInterval > 0) {
+          const delay = Math.min(this.runnerListUpdateInterval * 2 ** Math.max(0, this.runnerListFailures - 1),
+            Math.max(this.runnerListUpdateInterval, 60000));
+          const schedule = remaining => {
+            const wait = Math.min(remaining, 2147483647);
+            this.runnerListTimer = setTimeout(() => {
+              if (remaining > wait)
+                schedule(remaining - wait);
+              else
+                this.updateClassList();
+            }, wait);
+          };
+          schedule(Math.max(delay, retryAfter));
+        }
       });
+      return this.runnerListRequest;
     };
 
     // Update list of runners from time4o server
     AjaxViewer.prototype.updateRunnerList = function () {
-      var _this = this;
-      $.ajax({
-        url: _this.Time4oApiURL + "race/" + _this.time4oid + "/entry",
-        headers: _this.lastRunnerListHash ? { 'If-None-Match': _this.lastRunnerListHash } : {},
-        dataType: "json",
-        success: function (data, status, resp) {
-          if (resp.status == 200) {
-            _this.lastRunnerListHash = resp.getResponseHeader("etag").slice(1, -1);
-            data.status = "OK";
-            let dataLR = _this.Time4oEntryListToLiveres(data, _this.activeClasses);
-            _this.runnerList = new Map();
-            for (var j = 0; j < dataLR.runners.length; j++) {
-              var runner = dataLR.runners[j];
-              if (runner && runner.dbid != null)
-                _this.runnerList.set(String(runner.dbid), runner);
-            }
-            setTimeout(function () { _this.updateMessages(true); }, 500); // Refresh messages after updating runner list to get updated runner info for messages
+      return this.classesSource.getRunners({
+        classes: this.activeClasses, timeZone: this.timeZone, intervalMs: this.runnerListUpdateInterval
+      }).then(result => {
+        this.runnerListUpdateInterval = result.meta.pollAfterMs;
+        if (result.changed || !this.runnerList) {
+          this.runnerList = new Map();
+          for (const runner of result.data.runners) {
+            if (runner && runner.dbid != null)
+              this.runnerList.set(String(runner.dbid), runner);
           }
-          else
-            data = { status: "NOT MODIFIED" };
-        },
-        complete: function () {
-          _this.runnerListTimer = setTimeout(function () { _this.updateClassList(); }, _this.runnerListUpdateInterval);
+          setTimeout(() => this.updateMessages(true), 500);
         }
+        return result;
       });
     };
 

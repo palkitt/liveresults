@@ -3,7 +3,6 @@ const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs/promises");
-const os = require("node:os");
 const path = require("node:path");
 const { createServer } = require("node:net");
 global.window = { LiveResults: {} };
@@ -22,7 +21,7 @@ test("isolated LiveRes PHP endpoints", {
   timeout: 120000
 }, async t => {
   assert.equal(available.status, 0, available.stderr);
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "liveres-php-"));
+  const root = await fs.mkdtemp(path.join(__dirname, "liveres-php-"));
   let server;
   let serverLog = "";
   t.after(async () => {
@@ -31,7 +30,7 @@ test("isolated LiveRes PHP endpoints", {
       server.kill();
       await stopped;
     }
-    assert.equal(path.dirname(root), os.tmpdir());
+    assert.equal(path.dirname(root), __dirname);
     assert.ok(path.basename(root).startsWith("liveres-php-"));
     await fs.rm(root, { recursive: true, force: true });
   });
@@ -260,6 +259,187 @@ test("isolated LiveRes PHP endpoints", {
     const unchanged = await request("getlastpassings", params,
       { "If-None-Match": empty.response.headers.get("etag") });
     assert.equal(unchanged.response.status, 304);
+  });
+
+  await t.test("v2 cursors paginate ties and backlogs without skips or duplicates", async () => {
+    const raw = "2026-01-01 10:20:00";
+    const baseEvents = [
+      { changedRaw: raw, dbid: 1, Control: 31 },
+      { changedRaw: raw, dbid: 1, Control: 32 }
+    ];
+    const backlog = Array.from({ length: 230 }, (_, index) => ({
+      changedRaw: raw, dbid: Math.floor(index / 3) + 2, Control: 31 + index % 3
+    }));
+    for (const [method, extra, radio, batchSize] of [
+      ["getlastpassings", {}, false, 20],
+      ["getradiopassings", { code: "-1" }, true, 100]
+    ]) {
+      await setState({ passings: baseEvents, timeDiff: 3600 });
+      const options = { ...extra, cursor_v2: "1" };
+      const first = await request(method, options, {}, radio);
+      assert.equal(first.data.status, "OK");
+      assert.deepEqual(first.data.passings.map(p => p.cursor_control), [32, 31]);
+      assert.equal(first.data.since, radio ? raw : "2026-01-01 11:20:00");
+      assert.equal(first.data.since_dbid, 1);
+      assert.equal(first.data.since_control, 32);
+      await setState({ passings: [...baseEvents, ...backlog], timeDiff: 3600 });
+      let cursor = first.data;
+      const delivered = [];
+      const sizes = [];
+      for (;;) {
+        const params = { ...options, since: cursor.since, since_dbid: String(cursor.since_dbid),
+          since_control: String(cursor.since_control) };
+        const next = await request(method, params, {}, radio);
+        assert.equal(next.response.status, 200);
+        sizes.push(next.data.passings.length);
+        delivered.push(...next.data.passings.map(p => [p.cursor_dbid, p.cursor_control]));
+        if (!next.data.passings.length) {
+          assert.equal(next.data.since, cursor.since);
+          assert.equal(next.data.since_dbid, cursor.since_dbid);
+          assert.equal(next.data.since_control, cursor.since_control);
+          const unchanged = await request(method, params, { "If-None-Match": next.response.headers.get("etag") }, radio);
+          assert.equal(unchanged.response.status, 304);
+          assert.equal(unchanged.body, "");
+          break;
+        }
+        cursor = next.data;
+      }
+      assert.deepEqual(delivered, backlog.map(event => [event.dbid, event.Control]));
+      assert.deepEqual(sizes, radio ? [100, 100, 30, 0] : [...Array(11).fill(batchSize), 10, 0]);
+
+      await setState({ passings: [...baseEvents, ...backlog], timeDiff: 3600 });
+      const newest = await request(method, options, {}, radio);
+      const count = radio ? 100 : 3;
+      assert.equal(newest.data.passings.length, count);
+      assert.deepEqual(newest.data.passings.map(p => [p.cursor_dbid, p.cursor_control]),
+        [...backlog].reverse().slice(0, count).map(p => [p.dbid, p.Control]));
+      assert.equal(newest.data.since_dbid, backlog.at(-1).dbid);
+      assert.equal(newest.data.since_control, backlog.at(-1).Control);
+    }
+  });
+
+  await t.test("v2 cursor validation, empty snapshots and radio forest compatibility", async () => {
+    for (const [method, extra, radio] of [
+      ["getlastpassings", {}, false], ["getradiopassings", { code: "-1" }, true]
+    ]) {
+      const options = { ...extra, cursor_v2: "1" };
+      await setState({ deleted: true });
+      const empty = await request(method, options, {}, radio);
+      assert.equal(empty.data.status, "OK");
+      assert.deepEqual(empty.data.passings, []);
+      assert.deepEqual([empty.data.since, empty.data.since_dbid, empty.data.since_control], ["", 0, 0]);
+      for (const bad of [
+        { since: "2026-01-01 10:20:00" },
+        { since: "2026-01-01 10:20:00' OR 1=1 --", since_dbid: "1", since_control: "31" },
+        { since: "2026-02-30 10:20:00", since_dbid: "1", since_control: "31" },
+        { since: "2026-01-01 10:20:00", since_dbid: "1 OR 1=1", since_control: "31" },
+        { since: "2026-01-01 10:20:00", since_dbid: "1", since_control: "99999999999999999999999" },
+        { since: "", since_dbid: "1", since_control: "0" }
+      ]) {
+        const invalid = await request(method, { ...options, ...bad }, {}, radio);
+        assert.equal(invalid.response.status, 400, JSON.stringify(bad));
+        assert.equal(invalid.response.headers.get("etag"), null);
+      }
+    }
+    await setState();
+    const legacy = await request("getradiopassings", { code: "-2" }, {}, true);
+    const v2 = await request("getradiopassings", { code: "-2", cursor_v2: "1" }, {}, true);
+    assert.deepEqual(v2.data, legacy.data);
+    const badCode = await request("getradiopassings", { code: "1 OR 1=1", cursor_v2: "1" }, {}, true);
+    assert.equal(badCode.response.status, 400);
+  });
+
+  await t.test("radio bib filters are inclusive and paginate only matching events", async () => {
+    const timestamp = initialState.timestamp;
+    const events = Array.from({ length: 330 }, (_, index) => ({
+      changedRaw: timestamp, dbid: index + 1, Control: 31, bib: index % 3 - 1
+    }));
+    await setState({ passings: events });
+    const options = { cursor_v2: "1", code: "-1", minbib: "0", maxbib: "0" };
+    const snapshot = await request("getradiopassings", options, {}, true);
+    assert.equal(snapshot.data.passings.length, 100);
+    assert.ok(snapshot.data.passings.every(p => p.bib === "0"));
+    assert.equal(snapshot.data.since_dbid, 329);
+    let cursor = { since: timestamp, since_dbid: "0", since_control: "0" };
+    const received = [];
+    for (const size of [100, 10, 0]) {
+      const batch = await request("getradiopassings", { ...options, ...cursor }, {}, true);
+      assert.equal(batch.data.passings.length, size);
+      assert.ok(batch.data.passings.every(p => p.bib === "0"));
+      received.push(...batch.data.passings.map(p => p.cursor_dbid));
+      if (size === 0) {
+        assert.equal(batch.data.since_dbid, Number(cursor.since_dbid));
+        const unchanged = await request("getradiopassings", { ...options, ...cursor },
+          { "If-None-Match": batch.response.headers.get("etag") }, true);
+        assert.equal(unchanged.response.status, 304);
+      }
+      cursor = { since: batch.data.since, since_dbid: String(batch.data.since_dbid),
+        since_control: String(batch.data.since_control) };
+    }
+    assert.deepEqual(received, events.filter(p => p.bib === 0).map(p => p.dbid));
+    for (const [bounds, expected] of [[{ minbib: "1" }, "1"], [{ maxbib: "-1" }, "-1"]]) {
+      const filtered = await request("getradiopassings", { cursor_v2: "1", code: "-1", ...bounds }, {}, true);
+      assert.equal(filtered.data.passings.length, 100);
+      assert.ok(filtered.data.passings.every(p => p.bib === expected));
+    }
+    for (const v2 of [{}, { cursor_v2: "1" }]) {
+      const forest = await request("getradiopassings", { code: "-2", minbib: "0", maxbib: "0", ...v2 }, {}, true);
+      assert.equal(forest.data.passings.length, 110, "Forest remains an unbounded snapshot");
+      assert.ok(forest.data.passings.every(p => p.bib === "0"));
+      assert.equal(forest.data.since, undefined);
+      const empty = await request("getradiopassings", { code: "-2", minbib: "10", ...v2 }, {}, true);
+      assert.deepEqual(empty.data.passings, []);
+      assert.notEqual(empty.data.hash, forest.data.hash);
+    }
+    for (const code of ["-1", "-2"]) {
+      for (const bad of [{ minbib: "1 OR 1=1" }, { maxbib: "1.5" },
+        { minbib: "99999999999999999999999" }, { minbib: "2", maxbib: "1" }]) {
+        const invalid = await request("getradiopassings", { code, cursor_v2: "1", ...bad }, {}, true);
+        assert.equal(invalid.response.status, 400);
+        assert.equal(invalid.response.headers.get("etag"), null);
+      }
+    }
+    const legacy = await request("getradiopassings", { code: "-1" }, {}, true);
+    const ignored = await request("getradiopassings", { code: "-1", minbib: "invalid" }, {}, true);
+    assert.deepEqual(ignored.data, legacy.data);
+  });
+
+  await t.test("production query construction uses complete tuples and correct offsets", () => {
+    const script = `
+      function mysqli_real_escape_string($c, $s) { return addslashes($s); }
+      function mysqli_query($c, $q) { $GLOBALS['queries'][] = $q; return true; }
+      function mysqli_fetch_array($r) { return false; }
+      function mysqli_free_result($r) {}
+      require 'classEmma.class.php';
+      $e = (new ReflectionClass('Emma'))->newInstanceWithoutConstructor();
+      $e->m_CompId = 1; $e->m_TimeDiff = 3600;
+      $e->getLastPassings(20, '2026-01-01 11:20:00', 7, 32, true);
+      $e->getLastPassings(3, null, 0, 0, true);
+      $e->getRadioPassings(-1, '2026-01-01 10:20:00', 100, 7, 32, true);
+      $e->getRadioPassings(-1, '', 100, 0, 0, true);
+      $e->getRadioPassings(-1, '2026-01-01 10:20:00', 100, 7, 32, true, -1, 25);
+      $e->getRadioPassings(-2, '', 100, 0, 0, false, 0, 25);
+      $e->getRadioPassings(-1, '', 100);
+      $e->getRadioPassings(-2, '', 100);
+      echo json_encode($GLOBALS['queries']);
+    `;
+    const result = spawnSync(php, ["-n", "-r", script], {
+      cwd: path.join(web, "templates"), encoding: "utf8", windowsHide: true
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const queries = JSON.parse(result.stdout);
+    assert.match(queries[0], /\(results\.changed, runners\.dbid, results\.control\) > \('2026-01-01 10:20:00', 7, 32\)/);
+    assert.match(queries[0], /results\.changed ASC, runners\.dbid ASC, results\.Control ASC/);
+    assert.match(queries[1], /results\.changed DESC, runners\.dbid DESC, results\.Control DESC/);
+    assert.match(queries[2], /\(results\.changed, results\.dbid, results\.control\) > \('2026-01-01 10:20:00', 7, 32\)/);
+    assert.match(queries[2], /results\.changed ASC, results\.dbid ASC, results\.control ASC/);
+    assert.match(queries[3], /results\.changed DESC, results\.dbid DESC, results\.control DESC/);
+    assert.doesNotMatch(queries[3], /results\.changed > /);
+    assert.match(queries[4], /runners\.bib >= -1 AND runners\.bib <= 25/);
+    assert.ok(queries[4].indexOf("runners.bib >= -1") < queries[4].indexOf("limit 100"));
+    assert.match(queries[5], /runners\.bib >= 0 AND runners\.bib <= 25\s+ORDER BY runners\.Club/);
+    assert.doesNotMatch(queries[6], /runners\.bib [<>]=/);
+    assert.doesNotMatch(queries[7], /runners\.bib [<>]=/);
   });
 
   await t.test("preflight does not load competition data", async () => {
