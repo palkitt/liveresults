@@ -1,10 +1,11 @@
 <?php
+require_once __DIR__ . '/jsonresponse.php';
+if (liveResultsPreflight(array('getradiopassings')))
+	return;
+
 date_default_timezone_set("Europe/Oslo");
 if (isset($_GET['comp']) && !is_numeric($_GET['comp'])) {
-	insertHeader(60, false);
-	$protocol = (isset($_SERVER['SERVER_PROTOCOL']) ? $_SERVER['SERVER_PROTOCOL'] : 'HTTP/1.0');
-	header($protocol . ' ' . 400 . ' Bad Request');
-	echo ("{ \"status\": \"ERR\", \"message\": \"Wrong comp id\"}");
+	liveResultsJsonError('Wrong comp id');
 	return;
 } else if (isset($_GET['comp']))
 	$compid = $_GET['comp'];
@@ -131,21 +132,20 @@ if ($_GET['method'] == 'getradiopassings') {
 
 	if ($code == -2) {
 		$hash = MD5($ret);
-		if (isset($_GET['last_hash']) && $_GET['last_hash'] == $hash)
-			echo ("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT, \"active\": $isActive}");
+		if (liveResultsLegacyHashMatches($hash))
+			liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT, \"active\": $isActive}", false);
 		else
-			echo ("{ \"status\": \"OK\", $br\"passings\" : [$br$ret$br],$br \"hash\": \"$hash\", \"rt\": $RT, \"active\": $isActive}");
+			liveResultsSendJson("{ \"status\": \"OK\", $br\"passings\" : [$br$ret$br],$br \"hash\": \"$hash\", \"rt\": $RT, \"active\": $isActive}");
 	} else {
-		if ($num == 0)
-			echo ("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT, \"active\": $isActive}");
-		else
-			echo ("{ \"status\": \"OK\", $br\"passings\" : [$br$ret$br],$br \"hash\": \"$changedTime\", \"rt\": $RT, \"active\": $isActive}");
+		if ($num == 0 && !liveResultsConditionalRequest())
+			liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT, \"active\": $isActive}", false);
+		else {
+			$cursor = ($num == 0 ? $lastUpdate : $changedTime);
+			liveResultsSendJson("{ \"status\": \"OK\", $br\"passings\" : [$br$ret$br],$br \"hash\": \"$cursor\", \"rt\": $RT, \"active\": $isActive}");
+		}
 	}
 } else {
-	insertHeader($refreshTime, false);
-	$protocol = (isset($_SERVER['SERVER_PROTOCOL']) ? $_SERVER['SERVER_PROTOCOL'] : 'HTTP/1.0');
-	header($protocol . ' ' . 400 . ' Bad Request');
-	echo ("{ \"status\": \"ERR\", \"message\": \"No method given\"}");
+	liveResultsJsonError('No method given');
 }
 
 function formatTime($time, $status, $code, &$RunnerStatus)
@@ -193,11 +193,7 @@ function insertHeader($refreshTime, $update = true)
 	} else
 		$RT = $refreshTime;
 
-	header('content-type: application/json; charset=' . $CHARSET);
-	header('Access-Control-Allow-Origin: *');
-	header('Access-Control-Expose-Headers: Date');
-	header('cache-control: max-age=' . ($RT - 1));
-	header('Expires: ' . gmdate('D, d M Y H:i:s \G\M\T', time() + ($RT - 1)));
+	liveResultsJsonHeaders($RT, $CHARSET);
 
 	return $RT;
 }

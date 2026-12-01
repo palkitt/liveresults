@@ -2,14 +2,17 @@
 
 ## Status
 
-Step 2 review specification. This document defines the target behavior; it does
-not claim the transport or PHP migration is implemented. See the
-[measured baseline](json-retrieval-baseline.md) for existing behavior.
+Steps 1-2 are accepted and committed. Step 3 implements the LiveRes PHP portion
+and is awaiting review and commit. The browser transport/adapters are not yet
+migrated. See the [measured baseline](json-retrieval-baseline.md) for the
+pre-migration behavior.
 
 Existing conversion behavior is protected by focused tests. The new
 [HTTP acceptance suite](../web/js/tests/liveresults.http-contract.test.js)
 targets an explicitly configured isolated API and is skipped without it.
-Implement the PHP contract in Step 3 and the browser transport in Step 4.
+The [PHP endpoint harness](../web/js/tests/liveresults.php.test.js) now runs
+that suite automatically against actual PHP emitters with a synthetic data
+layer, without loading the database configuration or touching shared services.
 
 ## 1. Source operations
 
@@ -141,8 +144,11 @@ identity. Rendering receives independent data; table highlighting, sorting, or
 animation cannot mutate cached snapshots or another viewer's data.
 
 On `304`, never call JSON parsing. If the matching snapshot was evicted or is
-unavailable, perform exactly one unconditional recovery GET. A second `304`
-is a protocol error. Do not send wildcard validators from the transport.
+unavailable, perform exactly one full-body recovery GET without the cached
+validator. Normally this is unconditional; LiveRes passing reads use the
+guaranteed-nonmatching tag described below to retain modern empty-batch
+semantics. A second `304` is a protocol error. Do not send wildcard validators
+from the transport.
 
 Only the selected view generation can apply data or schedule another poll.
 Changing/stopping a view clears its timer and aborts its request. Check the
@@ -204,7 +210,7 @@ For successful GET representations:
 
 | Request | Expected response |
 | --- | --- |
-| No validator | `200`, full JSON and ETag |
+| No validator | `200`, full JSON and ETag, except legacy empty passing responses described below |
 | Matching strong or weak tag | `304`, empty body; GET uses weak comparison |
 | List containing a matching tag | `304`; parse quoted opaque tags, including commas inside quotes |
 | `If-None-Match: *` for an existing representation | `304`, even when arrays are empty |
@@ -218,6 +224,16 @@ it does not reactivate the query-hash shortcut. New clients do not send
 legacy meaning until Step 6 introduces the explicit cursor mapping. The
 precedence rule applies to content-validation hashes only: never discard a
 radio timestamp cursor, which selects the requested batch.
+
+Legacy empty last-passing deltas and ordinary radio reads retain their
+abbreviated `200` / `"NOT MODIFIED"` JSON without an ETag when no conditional
+header is present. To receive a complete empty batch and its validator,
+new LiveRes passing adapters must send `If-None-Match: ""` on the first request
+for a resource/cursor and on full-body recovery. This valid empty entity-tag
+cannot match a SHA-256 server validator, so it guarantees `200` with full JSON.
+Later requests for that same resource use the actual ETag. This is a
+LiveRes-only compatibility rule, not a transformation of Time4o/Emma tags.
+Empty conditional batches preserve the supplied cursor.
 
 ### CORS
 
@@ -233,7 +249,8 @@ Do not change authentication, write behavior, or enable credentialed requests.
 | Conversion preservation | Fixture class/entry pipeline, incomplete finish, metadata-dependent start/name, relay leg identities | Existing converter tests extended in Step 2 |
 | HTTP semantics | Full `200`, exact/strong/weak/list/wildcard `304`, quoted commas, mismatch, malformed header, precedence, legacy shortcut, pretty variant | Opt-in HTTP suite added in Step 2; run against Step 3 isolated API |
 | Header/error handling | Polling metadata, bodyless preflight, CORS exposure, uncached explicit bad-input response | Same HTTP suite |
-| Full invalidation | Change only course name, split definition, info, counts, active status, interval, runner name, deletion, or result | Step 3 deterministic PHP/data fixtures; not production mutations |
+| Full invalidation | Change only course name, split definition, info, counts, active status, interval, runner name, deletion, or result; retain validators when formatted bytes stay identical | Step 3 deterministic PHP/data fixtures; not production mutations |
+| Passing compatibility | Empty initial/recovery batches with `If-None-Match: ""`, subsequent `304`, legacy abbreviated responses, unchanged radio/compound cursors | Step 3 PHP endpoint harness |
 | Transport | No JSON parse on `304`, one cache-miss recovery, missing ETag, raw weak tags, Time4o exception, valid empty arrays, invalid JSON/API responses | Step 4 fake-fetch unit tests against actual transport |
 | Ownership | Caller mutation isolation, resource variants, multiple viewers, Time4o metadata invalidation on unchanged entries | Step 4 transport/adapter tests |
 | Lifecycle | Aborts, timeouts, late responses, retry reset/cap, `Retry-After`, one timer, pause/resume | Steps 4-5 with deterministic clocks |
@@ -248,13 +265,33 @@ HTTP tests mean an unavailable environment, not verified endpoint compliance.
 No new dependencies are required:
 
 ```powershell
-node --test web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.http-contract.test.js
-npx --no-install eslint web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.http-contract.test.js
+node --test web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.php.test.js
+npx --no-install eslint web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.php.test.js web\js\tests\liveresults.http-contract.test.js
+php -n -l web\api\jsonresponse.php
+php -n -l web\api\api.php
+php -n -l web\api\radioapi.php
+php -n -l web\js\tests\fixtures\classEmma.fixture.php
 ```
 
-For endpoint tests, configure an isolated, deterministic LiveRes test database
-with a competition and stable update factor, then start the PHP API using its
-normal configuration. Do not point this harness at a production competition.
+The PHP harness uses `php` on PATH, or an explicit `PHP_BINARY` executable:
+
+```powershell
+$env:PHP_BINARY = 'C:\xampp2\php\php.exe'
+node --test web\js\tests\liveresults.php.test.js
+& $env:PHP_BINARY -n -l web\api\jsonresponse.php
+Remove-Item Env:\PHP_BINARY
+```
+
+It copies the actual endpoints into a generated temporary web root and supplies
+a fictional Emma data layer. Its owned PHP server binds only to loopback, uses
+`-n` to avoid loading shared PHP configuration/extensions, and is stopped and
+removed after the tests. Missing PHP explicitly skips the harness; other
+startup/runtime failures fail it. A skipped run is not endpoint verification.
+No database, credentials, PHP package, or shared XAMPP service is required.
+
+For an additional real-database check, configure an isolated, deterministic
+LiveRes test database with a competition and stable update factor, then start
+the PHP API using its normal configuration. Do not point this harness at a production competition.
 It performs only GET/OPTIONS, but assumes stable responses during the run.
 
 ```powershell
@@ -266,4 +303,32 @@ Remove-Item Env:\LIVERES_TEST_API_URL, Env:\LIVERES_TEST_COMPETITION
 
 Set both variables explicitly. If a URL is supplied without a valid numeric
 competition ID, the suite fails rather than falling back to an arbitrary event.
-PHP syntax checks and data-mutation invalidation tests remain Step 3 gates.
+### Step 3 evidence and remaining limits
+
+- The isolated harness covers every migrated read, full-representation
+  invalidation, zero polling intervals, conditional/legacy empty batches,
+  CORS/preflight, explicit API/encoding errors, and write/download exclusions.
+  Invalid generated JSON is logged and returns an uncached JSON error with
+  HTTP `500`, rather than malformed success or an ETag. Existing API-level
+  errors keep their legacy status/body and become uncacheable.
+- A one-off comparison with Step 2 commit `f5e428f`, using the same synthetic
+  data and checkout line endings, verified identical legacy response bytes for
+  25 normal, hash-shortcut, and empty-delta cases. No query or row-builder
+  changes were made.
+- Conditional requests still execute the existing data-read and serialization
+  path before hashing; the harness verifies identical classes data-layer calls
+  for initial and unchanged requests. This reduces unchanged response body
+  transfer to zero, **not database work**.
+- A bounded local PHP 8.3 CLI sample of 100 decode-and-SHA-256 iterations over
+  an 87,917-byte fictional 1,000-row body averaged approximately 1.34 ms.
+  This measures only the added decode/hash work, not SQL, serialization,
+  hosting compression, network latency, or production performance. Decoding
+  also adds temporary memory use.
+- Actual MySQL query timing, large live-event memory/latency, hosting-layer
+  headers/compression, and deployed browser CORS remain staging/deployment
+  checks. The local fixture result is not a substitute for these checks.
+
+Deploy [the shared helper](../web/api/jsonresponse.php) before or atomically
+with [the general API](../web/api/api.php) and
+[the radio API](../web/api/radioapi.php). Existing JavaScript is unchanged and
+continues using legacy behavior; new browser transport comes in later steps.

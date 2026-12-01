@@ -78,7 +78,7 @@ test("LiveRes conditional HTTP contract", {
     });
   }
 
-  for (const value of ['"different"', "malformed", ""]) {
+  for (const value of ['"different"', "malformed", "", `${etag}, malformed`]) {
     await t.test(`HTTP precedence for nonmatching header ${JSON.stringify(value)}`, async () => {
       const { response, body } = await request(
         { last_hash: payload.hash }, { "If-None-Match": value });
