@@ -2,9 +2,9 @@
 
 ## Status
 
-Steps 1-3 are accepted and committed. Step 4 implements the shared browser
-transport and the classes slice for all three providers and is awaiting review
-and commit. Other result/runner/passing reads still use their existing paths.
+Steps 1-4 are accepted and committed. Step 5 unifies class and club result
+retrieval and is awaiting review. Runner and passing reads still use their
+existing paths.
 See the [measured baseline](json-retrieval-baseline.md) for pre-migration behavior.
 
 Existing conversion behavior is protected by focused tests. The new
@@ -96,6 +96,21 @@ Every snapshot operation resolves to:
 - `receivedAt` is the local completion timestamp after reading/validating the
   response. Separate freshness from whether results changed.
 - `pollAfterMs` is a nonnegative integer. Zero means no automatic next poll.
+- LiveRes `getClassResults` performs the class-change check internally once
+  the selected class/options have a stored positive `lastchanged`. If the
+  selected entry still has exactly that timestamp, it resolves with
+  `changed: false`, a fresh copy of the stored class data with the change
+  list's `active` flag applied, and the change-list `httpStatus`,
+  `pollAfterMs`, `serverDate` and `receivedAt`. Its `meta.etag` remains
+  the class-result validator (never the change-list validator), and
+  `meta.validatedBy` is `"getClassChanges"`. Any other timestamp (higher,
+  lower, or missing, treated as `0`) and any stored `0` fetch the class
+  results with their own validator. The observed timestamp is stored only
+  after that fetch succeeds, so failed fetches are retried. The adapter also
+  conditionally revalidates the full class representation at the configured
+  classes interval (60 seconds in the main viewer), so metadata-only changes
+  and deletions that do not alter the maximum timestamp cannot remain stale
+  indefinitely. This adds one full class read per interval while polling.
 
 Polling metadata precedence:
 
@@ -345,7 +360,7 @@ unchanged; Step 4 migrates classes only.
 `JsonTransport`, `RetrievalError`, and `createSource` on the existing
 `LiveResults` namespace (or `Messages` on the message page). Load it after the
 viewer, common helpers, and any Time4o converter, before constructing viewers.
-The source currently exposes `getClasses`; later operations are not yet migrated.
+At the end of Step 4, the source exposed `getClasses` only.
 
 ```javascript
 const source = LiveResults.createSource({
@@ -422,3 +437,26 @@ five affected PHP page references, after the Step 3 server support. Script URLs
 are versioned `20261201` to avoid stale cached clients missing the dependency.
 Roll back these client assets/page references together if necessary; keep the
 backward-compatible PHP support.
+
+## 8. Class and club results (Step 5 review)
+
+The shared source provides class and club result operations for all three
+providers. The viewer owns a single selected-result request and timer,
+cancels obsolete selections, retries failures, and awaits Time4o class
+metadata. Normalization happens before rendering; unchanged Time4o entries are
+re-normalized when classes or the time zone change. Empty results clear old
+rows, and changed column structures rebuild the table while restoring named
+column visibility and sorting. Other result views and live streams remain on
+their previous retrieval paths.
+
+Verification used synthetic provider responses and the isolated PHP fixture,
+not a live event. The Node suite covers navigation, cancellation, retries,
+revisits, metadata changes, empty results and structural rebuilds. An
+interactive browser smoke used the actual viewer and DataTables scripts with
+synthetic fetch responses: class rendering for all three providers, conditional
+Time4o and Emma reads, LiveRes club rendering, structural column changes and
+empty-to-populated transitions were exercised. Hosting-specific CORS and live
+provider behavior remain deployment checks.
+
+Deploy the updated viewer, source, language templates and page references
+together; the affected viewer pages use version `20261201-3`.

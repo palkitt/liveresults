@@ -38,6 +38,9 @@ $_FIRSTPAGELIVE = "Online";
 
 //new 2.0
 $_LOADINGRESULTS = "Ladataan tuloksia...";
+$_RESULTSLOADFAILED = "Tulosten lataus epäonnistui";
+$_RESULTSUPDATEFAILED = "Tulosten päivitys epäonnistui";
+$_UPDATEERROR = "Virhe";
 $_ON = "On";
 $_OFF = "Off";
 $_TEXTSIZE = "Tekstikoko";

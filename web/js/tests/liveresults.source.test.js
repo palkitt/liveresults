@@ -5,7 +5,7 @@ const { responses } = require("./fixtures/results-retrieval-baseline.json");
 global.window = { LiveResults: { AjaxViewer: class AjaxViewer {} } };
 require("../liveresults.time4o.js");
 require("../liveresults.source.js");
-const { JsonTransport, createSource } = window.LiveResults;
+const { JsonTransport, RetrievalError, createSource } = window.LiveResults;
 const normalizer = new window.LiveResults.AjaxViewer();
 const resource = { provider: "liveres", competitionId: "1", language: "en", operation: "getClasses" };
 
@@ -46,9 +46,203 @@ function source(provider, transport, options = {}) {
     provider, transport, competitionId: "fixture-event", language: "en",
     baseUrl: provider === "liveres" ? "https://fixture.example/api.php" : "https://fixture.example/",
     normalizeTime4oClasses: normalizer.Time4oClassesToLiveres.bind(normalizer),
+    normalizeTime4oResults: normalizer.Time4oResultsToLiveres.bind(normalizer),
+    normalizeTime4oClub: normalizer.Time4oClubResultsToLiveres.bind(normalizer),
     ...options
   });
 }
+
+test("class and club adapters use provider-specific resources and preserve result options", async () => {
+  for (const provider of ["liveres", "time4o", "emma"]) {
+    const classPayload = provider === "time4o" ? responses.time4oEntries.body : {
+      status: "OK", className: "Fixture Open", results: [], splitcontrols: []
+    };
+    const clubPayload = provider === "time4o" ? responses.time4oEntries.body : {
+      status: "OK", clubName: "Fixture Club", results: []
+    };
+    const { transport, calls } = transportWith([
+      json(classPayload, { ETag: '"class"' }), unchanged(),
+      json(clubPayload, { ETag: '"club"' }), unchanged()
+    ]);
+    const adapter = source(provider, transport);
+    const classes = normalizer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+    const classId = provider === "time4o" ? "fixture-class" : "Fixture Open";
+    const clubId = provider === "time4o" ? "fixture-club" : "Fixture Club";
+    const options = { classes, timeZone: "Europe/Oslo", includeTotal: true, noSplits: true };
+    const first = await adapter.getClassResults({ classId, ...options });
+    assert.ok(Array.isArray(first.data.results));
+    assert.ok(Array.isArray(first.data.splitcontrols));
+    assert.equal((await adapter.getClassResults({ classId, ...options })).changed, false);
+    assert.ok(Array.isArray((await adapter.getClubResults({ clubId, ...options })).data.results));
+    assert.equal((await adapter.getClubResults({ clubId, ...options })).changed, false);
+    const classUrl = new URL(calls[0].url);
+    const clubUrl = new URL(calls[2].url);
+    if (provider === "liveres") {
+      assert.equal(classUrl.searchParams.get("method"), "getclassresults");
+      assert.equal(classUrl.searchParams.get("nosplits"), "true");
+      assert.equal(classUrl.searchParams.get("includetotal"), "true");
+      assert.equal(clubUrl.searchParams.get("method"), "getclubresults");
+      assert.equal(clubUrl.searchParams.get("includetotal"), "true");
+    } else if (provider === "time4o") {
+      assert.equal(classUrl.searchParams.get("raceClassId"), classId);
+      assert.equal(clubUrl.searchParams.get("organisationId"), clubId);
+    } else {
+      assert.equal(classUrl.pathname, "/fixture-event/classresults");
+      assert.equal(clubUrl.pathname, "/fixture-event/clubresults");
+    }
+    assert.equal(calls[1].headers["If-None-Match"], provider === "time4o" ? "class" : '"class"');
+  }
+});
+
+test("Time4o unchanged entries re-normalize when class metadata or time zone changes", async () => {
+  const { transport } = transportWith([
+    json(responses.time4oEntries.body, { ETag: '"entries"' }), unchanged(), unchanged()
+  ]);
+  const adapter = source("time4o", transport);
+  const classes = normalizer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+  const first = await adapter.getClassResults({ classId: "fixture-class", classes, timeZone: "Europe/Oslo" });
+  assert.equal(first.data.results[0].class, "Fixture Open");
+  const renamed = structuredClone(classes);
+  renamed[0].className = "Renamed";
+  const next = await adapter.getClassResults({ classId: "fixture-class", classes: renamed, timeZone: "Europe/Oslo" });
+  assert.equal(next.changed, true);
+  assert.equal(next.data.results[0].class, "Renamed");
+  assert.equal((await adapter.getClassResults({
+    classId: "fixture-class", classes: renamed, timeZone: "Europe/Helsinki"
+  })).changed, true);
+});
+
+test("Time4o normalized split metadata is independent of the source classes", async () => {
+  const { transport } = transportWith([json(responses.time4oEntries.body)]);
+  const classes = normalizer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+  classes[0].splitcontrols.push({ code: 31, name: "Radio" });
+  const result = await source("time4o", transport).getClassResults({
+    classId: "fixture-class", classes, timeZone: "Europe/Oslo"
+  });
+  result.data.splitcontrols[0].name = "Renderer mutation";
+  assert.equal(classes[0].splitcontrols[0].name, "Radio");
+});
+
+test("Time4o club results resolve numeric class identifiers against normalized class metadata", async () => {
+  const rawClass = structuredClone(responses.time4oClasses.body);
+  rawClass.data[0].id = 123;
+  const entries = structuredClone(responses.time4oEntries.body);
+  entries.data[0].raceClassId = 123;
+  const classes = normalizer.Time4oClassesToLiveres(rawClass).classes;
+  classes[0].id = String(classes[0].id);
+  const { transport } = transportWith([json(entries)]);
+  const result = await source("time4o", transport).getClubResults({
+    clubId: "fixture-club", classes, timeZone: "Europe/Oslo"
+  });
+  assert.equal(result.data.results[0].class, "Fixture Open");
+});
+
+test("Time4o club results re-normalize unchanged entries when classes change", async () => {
+  const { transport } = transportWith([json(responses.time4oEntries.body, { ETag: '"club"' }), unchanged()]);
+  const adapter = source("time4o", transport);
+  const classes = normalizer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+  await adapter.getClubResults({ clubId: "fixture-club", classes, timeZone: "Europe/Oslo" });
+  const renamed = structuredClone(classes);
+  renamed[0].className = "Renamed";
+  const result = await adapter.getClubResults({ clubId: "fixture-club", classes: renamed, timeZone: "Europe/Oslo" });
+  assert.equal(result.changed, true);
+  assert.equal(result.data.results[0].class, "Renamed");
+});
+
+test("empty class results need no split controls and invalid identifiers are rejected", async () => {
+  const { transport } = transportWith([json({ results: [] })]);
+  const adapter = source("emma", transport);
+  assert.deepEqual((await adapter.getClassResults({ classId: "Empty" })).data.splitcontrols, []);
+  assert.throws(() => adapter.getClassResults(), RetrievalError);
+  assert.throws(() => adapter.getClubResults({ clubId: "" }), RetrievalError);
+  assert.throws(() => adapter.getClassResults({ classId: NaN }), RetrievalError);
+  assert.throws(() => adapter.getClassResults({ classId: "Open", intervalMs: -1 }), RetrievalError);
+});
+
+test("LiveRes class results revalidate internally through independent class-change validators", async () => {
+  const body = { ...responses.liveresClassResults.body, lastchanged: 5, active: 1 };
+  const changes = (lastchanged, active = 1) => ({ status: "OK", active,
+    lastchanged: lastchanged === null ? [] : [{ class: "Fixture Open", lastchanged }] });
+  const { transport, calls } = transportWith([
+    json(body, { ETag: 'W/"results"' }),
+    json(changes(5, 0), { ETag: 'W/"changes"', "X-LiveResults-Poll-After": "7" }),
+    unchanged({ ETag: 'W/"changes"' }),
+    json(changes(4), { ETag: 'W/"lower"' }), unchanged(),
+    json(changes(null), { ETag: 'W/"missing"' }), json({ ...body, results: [], lastchanged: 0 }),
+    json({ ...body, results: [], lastchanged: 0 })
+  ]);
+  const adapter = source("liveres", transport);
+  const read = () => adapter.getClassResults({ classId: "Fixture Open" });
+  const first = await read();
+  first.data.results.length = 0;
+
+  const unchangedResult = await read();
+  assert.equal(unchangedResult.changed, false);
+  assert.equal(unchangedResult.data.active, 0);
+  assert.equal(unchangedResult.data.results.length, body.results.length);
+  assert.equal(unchangedResult.meta.pollAfterMs, 7000);
+  assert.equal(unchangedResult.meta.etag, 'W/"results"');
+  assert.equal(unchangedResult.meta.validatedBy, "getClassChanges");
+  unchangedResult.data.results.length = 0;
+  const repeated = await read();
+  assert.equal(repeated.changed, false);
+  assert.equal(repeated.data.results.length, body.results.length);
+  assert.equal(calls[2].headers["If-None-Match"], 'W/"changes"');
+
+  // A lower timestamp still refetches, using the class-result validator.
+  assert.equal((await read()).changed, false);
+  assert.equal(calls[4].headers["If-None-Match"], 'W/"results"');
+  assert.equal(new URL(calls[4].url).searchParams.get("method"), "getclassresults");
+  // A class missing from the change list after a positive timestamp refetches to clear deleted results.
+  const cleared = await read();
+  assert.equal(cleared.changed, true);
+  assert.deepEqual(cleared.data.results, []);
+  // An empty class always fetches results, as legacy clients did.
+  await read();
+  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get("method")), [
+    "getclassresults", "getclasseslastchanged", "getclasseslastchanged", "getclasseslastchanged",
+    "getclassresults", "getclasseslastchanged", "getclassresults", "getclassresults"
+  ]);
+  assert.throws(() => source("emma", transport).getClassChanges(), RetrievalError);
+});
+
+test("LiveRes failed refetches retry results until a newer class change is stored", async () => {
+  const body = { ...responses.liveresClassResults.body, lastchanged: 5 };
+  const changes = { status: "OK", active: 1, lastchanged: [{ class: "Fixture Open", lastchanged: 6 }] };
+  const { transport, calls } = transportWith([
+    json(body), json(changes), new Response("", { status: 503 }),
+    json(changes), json({ ...body, lastchanged: 6 }), json(changes)
+  ]);
+  const adapter = source("liveres", transport);
+  const read = () => adapter.getClassResults({ classId: "Fixture Open" });
+  await read();
+  await assert.rejects(read(), error => error.httpStatus === 503);
+  assert.equal((await read()).changed, true);
+  assert.equal((await read()).changed, false);
+  assert.equal(calls.length, 6);
+});
+
+test("LiveRes periodically revalidates class metadata even without a result timestamp change", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 });
+  const body = { ...responses.liveresClassResults.body, lastchanged: 5 };
+  const changes = { status: "OK", active: 1, lastchanged: [{ class: "Fixture Open", lastchanged: 5 }] };
+  const { transport, calls } = transportWith([
+    json(body, { ETag: 'W/"old"' }),
+    json(changes),
+    json({ ...body, splitcontrols: [{ code: 31, name: "New control" }] }, { ETag: 'W/"new"' })
+  ]);
+  const adapter = source("liveres", transport, { pollAfterMs: 60000 });
+  await adapter.getClassResults({ classId: "Fixture Open" });
+  t.mock.timers.setTime(1059999);
+  assert.equal((await adapter.getClassResults({ classId: "Fixture Open" })).changed, false);
+  t.mock.timers.setTime(1060000);
+  const result = await adapter.getClassResults({ classId: "Fixture Open" });
+  assert.equal(result.changed, true);
+  assert.equal(result.data.splitcontrols[0].name, "New control");
+  assert.equal(new URL(calls[1].url).searchParams.get("method"), "getclasseslastchanged");
+  assert.equal(new URL(calls[2].url).searchParams.get("method"), "getclassresults");
+  assert.equal(calls[2].headers["If-None-Match"], 'W/"old"');
+});
 
 test("native conditional GET preserves raw tags, metadata and independent cached snapshots", async () => {
   const { transport, calls } = transportWith([

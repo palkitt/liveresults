@@ -42,7 +42,7 @@
       this.snapshots = new Map();
     }
 
-    async request({ url, resource, signal, normalize, pollAfterMs = 60000, outgoingEtag = tag => tag }) {
+    async request({ url, resource, signal, normalize, pollAfterMs = 60000, outgoingEtag = tag => tag, dependency = null }) {
       const address = new URL(url);
       address.hash = "";
       address.searchParams.sort();
@@ -116,8 +116,8 @@
           if (!Number.isFinite(meta.serverDate))
             meta.serverDate = null;
           controller.signal.throwIfAborted();
-          this.snapshots.set(key, { raw: structuredClone(raw), etag: meta.etag, pollAfterMs: meta.pollAfterMs });
-          return { changed: response.status !== 304, data, meta };
+          this.snapshots.set(key, { raw: structuredClone(raw), etag: meta.etag, pollAfterMs: meta.pollAfterMs, dependency });
+          return { changed: response.status !== 304 || cached.dependency !== dependency, data, meta };
         }
       } catch (error) {
         if (timedOut)
@@ -135,13 +135,16 @@
   }
 
   function createSource({ provider, baseUrl, competitionId, language = "en", pollAfterMs = 60000,
-    normalizeTime4oClasses, transport = new JsonTransport() }) {
+    normalizeTime4oClasses, normalizeTime4oResults, normalizeTime4oClub,
+    transport = new JsonTransport() }) {
     if (!["liveres", "time4o", "emma"].includes(provider))
       throw new Error(`Unsupported results source: ${provider}`);
     const base = new URL(baseUrl, globalThis.document?.baseURI);
     const resource = { provider, competitionId: String(competitionId), language, operation: "getClasses" };
     if (!Number.isSafeInteger(pollAfterMs) || pollAfterMs < 0)
       throw new RetrievalError("Invalid configured polling interval", resource);
+    const outgoingEtag = provider === "time4o" ?
+      tag => /^"[^"]*"$/.test(tag) ? tag.slice(1, -1) : tag : undefined;
     let url;
     if (provider === "liveres") {
       url = new URL(base);
@@ -182,13 +185,139 @@
       return result;
     }
 
+    function resultsRequest(operation, { id, includeTotal = false, noSplits = false, signal,
+      classes, timeZone, intervalMs }) {
+      if (!["string", "number"].includes(typeof id) || String(id).length === 0 ||
+        (typeof id === "number" && !Number.isFinite(id)))
+        throw new RetrievalError("A result identifier is required", { ...resource, operation });
+      const requestResource = { ...resource, operation };
+      if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 0))
+        throw new RetrievalError("Invalid configured polling interval", requestResource);
+      const isClass = operation === "getClassResults";
+      const normalizationClasses = classes === undefined ? undefined : structuredClone(classes);
+      let address;
+      if (provider === "liveres") {
+        address = new URL(url);
+        address.searchParams.set("method", isClass ? "getclassresults" : "getclubresults");
+        address.searchParams.set(isClass ? "class" : "club", id);
+        address.searchParams.set("unformattedTimes", "true");
+        if (isClass)
+          address.searchParams.set("nosplits", String(noSplits));
+        if (includeTotal)
+          address.searchParams.set("includetotal", "true");
+      } else {
+        address = new URL(provider === "time4o" ? `race/${encodeURIComponent(resource.competitionId)}/entry` :
+          `${encodeURIComponent(resource.competitionId)}/${isClass ? "classresults" : "clubresults"}`, base);
+        address.searchParams.set(provider === "time4o" ? (isClass ? "raceClassId" : "organisationId") :
+          (isClass ? "class" : "club"), id);
+      }
+      const normalize = payload => {
+        let result;
+        if (provider === "time4o") {
+          if (!Array.isArray(payload.data) || !Array.isArray(normalizationClasses))
+            throw new Error("Expected Time4o entries and class metadata");
+          const convert = isClass ? normalizeTime4oResults : normalizeTime4oClub;
+          if (typeof convert !== "function")
+            throw new Error("Time4o result normalizer is not loaded");
+          const classInfo = isClass ?
+            normalizationClasses.find(item => String(item.id) === String(id)) : normalizationClasses;
+          if (!classInfo)
+            throw new Error("Time4o class metadata is unavailable");
+          const entries = payload.data.map(entry =>
+            entry && typeof entry.raceClassId === "number" ?
+              { ...entry, raceClassId: String(entry.raceClassId) } : entry);
+          result = convert({ ...payload, data: entries, type: "classresults" }, classInfo);
+        } else {
+          if ((provider === "liveres" && payload.status !== "OK") || !Array.isArray(payload.results))
+            throw new Error("Expected a successful results array");
+          result = { ...payload, status: "OK" };
+          if (provider === "emma" && result.splitcontrols === undefined && result.splitControls !== undefined)
+            result.splitcontrols = result.splitControls;
+        }
+        if (!Array.isArray(result?.results))
+          throw new Error("Expected normalized results");
+        if (isClass && result.results.length === 0 && result.splitcontrols === undefined)
+          result.splitcontrols = [];
+        if (isClass && !Array.isArray(result.splitcontrols))
+          throw new Error("Expected class split controls");
+        return result;
+      };
+      return transport.request({
+        url: address.href, resource: requestResource, signal, normalize,
+        pollAfterMs: intervalMs ?? pollAfterMs,
+        dependency: provider === "time4o" ? JSON.stringify([normalizationClasses, timeZone]) : null, outgoingEtag
+      });
+    }
+
+    function getClassChanges({ signal, intervalMs } = {}) {
+      if (provider !== "liveres")
+        throw new RetrievalError("Class change checks are only supported by LiveRes",
+          { ...resource, operation: "getClassChanges" });
+      if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 0))
+        throw new RetrievalError("Invalid configured polling interval", { ...resource, operation: "getClassChanges" });
+      const address = new URL(url);
+      address.searchParams.set("method", "getclasseslastchanged");
+      return transport.request({
+        url: address.href, resource: { ...resource, operation: "getClassChanges" }, signal,
+        pollAfterMs: intervalMs ?? pollAfterMs,
+        normalize(payload) {
+          if (payload.status !== "OK" || !Array.isArray(payload.lastchanged))
+            throw new Error("Expected class change metadata");
+          return payload;
+        }
+      });
+    }
+
+    // LiveRes class results are revalidated through the lightweight class-change list while the
+    // selected class has a positive change timestamp. Any other observed timestamp, including a
+    // lower or missing one, fetches the class results again.
+    const classChanges = new Map();
+    function liveResClassResults(options) {
+      const key = JSON.stringify([String(options.id), !!options.includeTotal, !!options.noSplits]);
+      const fetchResults = observed => resultsRequest("getClassResults", options).then(result => {
+        options.signal?.throwIfAborted();
+        const lastChanged = observed ?? Number(result.data.lastchanged);
+        classChanges.set(key, {
+          data: structuredClone(result.data), etag: result.meta.etag,
+          lastChanged: Number.isFinite(lastChanged) ? lastChanged : 0,
+          validatedAt: result.meta.receivedAt
+        });
+        return result;
+      });
+      const state = classChanges.get(key);
+      if (!(state?.lastChanged > 0) || Date.now() - state.validatedAt >= pollAfterMs)
+        return fetchResults();
+      return getClassChanges({ signal: options.signal, intervalMs: options.intervalMs }).then(changes => {
+        options.signal?.throwIfAborted();
+        const entry = changes.data.lastchanged.find(item => item && String(item.class) === String(options.id));
+        const observed = entry ? Number(entry.lastchanged) : 0;
+        if (observed !== state.lastChanged)
+          return fetchResults(observed);
+        if (changes.data.active !== undefined)
+          state.data.active = changes.data.active;
+        return {
+          changed: false,
+          data: structuredClone(state.data),
+          meta: { ...changes.meta, etag: state.etag, validatedBy: "getClassChanges" }
+        };
+      });
+    }
+
     return {
       getClasses({ signal } = {}) {
         return transport.request({
-          url: url.href, resource, signal, normalize, pollAfterMs,
-          outgoingEtag: provider === "time4o" ? tag => /^"[^"]*"$/.test(tag) ? tag.slice(1, -1) : tag : undefined
+          url: url.href, resource, signal, normalize, pollAfterMs, outgoingEtag
         });
-      }
+      },
+      getClassResults({ classId, ...options } = {}) {
+        if (provider === "liveres")
+          return liveResClassResults({ ...options, id: classId });
+        return resultsRequest("getClassResults", { ...options, id: classId });
+      },
+      getClubResults({ clubId, ...options } = {}) {
+        return resultsRequest("getClubResults", { ...options, id: clubId });
+      },
+      getClassChanges
     };
   }
 

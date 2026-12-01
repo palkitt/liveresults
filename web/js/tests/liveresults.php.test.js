@@ -120,6 +120,27 @@ test("isolated LiveRes PHP endpoints", {
     assert.notEqual(changed.meta.etag, first.meta.etag);
   });
 
+  await t.test("class, club and change adapters independently revalidate actual PHP responses", async () => {
+    const source = window.LiveResults.createSource({
+      provider: "liveres", baseUrl: new URL("api.php", base).href, competitionId: "1", language: "en"
+    });
+    const operations = [
+      [() => source.getClassResults({ classId: "Fixture Open" }), 200, 200, "getClassChanges"],
+      [() => source.getClubResults({ clubId: "Fixture Club" }), 200, 304, undefined],
+      [() => source.getClassChanges(), 304, 304, undefined]
+    ];
+    for (const [operation, firstStatus, status, validatedBy] of operations) {
+      const first = await operation();
+      assert.equal(first.meta.httpStatus, firstStatus);
+      assert.equal(first.changed, firstStatus === 200);
+      const unchanged = await operation();
+      assert.equal(unchanged.meta.httpStatus, status);
+      assert.equal(unchanged.meta.validatedBy, validatedBy);
+      assert.equal(unchanged.changed, false);
+      assert.deepEqual(unchanged.data, first.data);
+    }
+  });
+
   await t.test("all mapped read representations support unchanged HTTP responses", async () => {
     for (const [method, parameters, radio = false] of [
       ["getclasses", {}], ["getclassresults", { class: "Fixture Open", unformattedTimes: "true" }],

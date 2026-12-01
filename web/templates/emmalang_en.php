@@ -43,6 +43,9 @@ $_FIRSTPAGELIVE = "Live";
 //new 2.0
 
 $_LOADINGRESULTS = "Loading results...";
+$_RESULTSLOADFAILED = "Failed to load results";
+$_RESULTSUPDATEFAILED = "Failed to update results";
+$_UPDATEERROR = "Error";
 $_ON = "On";
 $_OFF = "Off";
 $_TEXTSIZE = "Textsize";

@@ -81,6 +81,9 @@ $_FIRSTPAGELIVE = "Live";
 //new 2.0
 
 $_LOADINGRESULTS = "Chargement des résultats...";
+$_RESULTSLOADFAILED = "Impossible de charger les résultats";
+$_RESULTSUPDATEFAILED = "Impossible de mettre à jour les résultats";
+$_UPDATEERROR = "Erreur";
 
 $_ON = "On";
 

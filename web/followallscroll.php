@@ -133,12 +133,12 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 	<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap">
 	<link rel="stylesheet" type="text/css" href="css/style-liveres.css">
 	<script src="<?= $DataTablesURL ?>datatables.min.js"></script>
-	<script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201"></script>
+	<script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-3"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
 	<?php if ($isTime4oComp) { ?>
 		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
 	<?php } ?>
-	<script src="js/liveresults.source.js?v=20261201"></script>
+	<script src="js/liveresults.source.js?v=20261201-3"></script>
 	<script language="javascript" type="text/javascript">
 		var Resources = {
 			_TITLE: "<?= $_TITLE ?>",
@@ -169,6 +169,9 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 			_FIRSTPAGECHOOSE: "<?= $_FIRSTPAGECHOOSE ?>",
 			_FIRSTPAGEARCHIVE: "<?= $_FIRSTPAGEARCHIVE ?>",
 			_LOADINGRESULTS: "<?= $_LOADINGRESULTS ?>",
+			_RESULTSLOADFAILED: "<?= $_RESULTSLOADFAILED ?>",
+			_RESULTSUPDATEFAILED: "<?= $_RESULTSUPDATEFAILED ?>",
+			_UPDATEERROR: "<?= $_UPDATEERROR ?>",
 			_ON: "<?= $_ON ?>",
 			_OFF: "<?= $_OFF ?>",
 			_TEXTSIZE: "<?= $_TEXTSIZE ?>",
@@ -283,11 +286,11 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 								res[j].activeClasses = classes;
 							<?php } ?>
 
-							res[j].chooseClass(className);
-
 							// Qualification limits and classes (last limit is default)
 							res[j].qualLimits = [<?= $qualLimits ?>];
 							res[j].qualClasses = [<?= $qualClasses ?>];
+
+							res[j].chooseClass(className);
 
 							j++;
 						}

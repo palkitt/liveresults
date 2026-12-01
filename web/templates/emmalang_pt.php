@@ -39,6 +39,9 @@ $_FIRSTPAGEARCHIVE = "Arquivo";
 $_FIRSTPAGELIVE = "Ao vivo";
 //new 2.0
 $_LOADINGRESULTS = "A carregar resultados...";
+$_RESULTSLOADFAILED = "Falha ao carregar os resultados";
+$_RESULTSUPDATEFAILED = "Falha ao atualizar os resultados";
+$_UPDATEERROR = "Erro";
 $_ON = "Ligada";
 $_OFF = "Desligada";
 $_TEXTSIZE = "Tamanho do texto";

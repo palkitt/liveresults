@@ -64,6 +64,9 @@ $_FIRSTPAGEARCHIVE = "Archiwum";
 $_FIRSTPAGELIVE = "Live";
 //new 2.0
 $_LOADINGRESULTS = "Ładuję wyniki...";
+$_RESULTSLOADFAILED = "Nie udało się załadować wyników";
+$_RESULTSUPDATEFAILED = "Nie udało się zaktualizować wyników";
+$_UPDATEERROR = "Błąd";
 $_ON = "Wł.";
 $_OFF = "Wył.";
 $_TEXTSIZE = "Rozmiar tekstu";

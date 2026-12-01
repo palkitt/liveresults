@@ -5,8 +5,10 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { responses } = require("./fixtures/results-retrieval-baseline.json");
 
-function setup(sequence, provider = "liveres", messages = false, { local = false, competitionId = "fixture-event" } = {}) {
+function setup(sequence, provider = "liveres", messages = false,
+  { local = false, competitionId = "fixture-event", resources = { _NOCLASSESYET: "No classes" }, single = false, hash = "" } = {}) {
   const elements = new Map();
+  const events = { ready: [], hashchange: [] };
   const timers = new Map();
   const calls = [];
   const errors = [];
@@ -18,15 +20,21 @@ function setup(sequence, provider = "liveres", messages = false, { local = false
       elements.set(selector, { value: "", writes: 0 });
     const element = elements.get(selector);
     const chain = {
-      ready() {}, on() {},
+      ready(fn) { events.ready.push(fn); return chain; },
+      on(name, fn) { events[name]?.push(fn); return chain; },
       html(value) { element.value = value; element.writes++; return chain; },
-      removeClass() { return chain; }, addClass() { return chain; }, show() { return chain; }
+      text(value) { element.value = value; element.writes++; return chain; },
+      removeClass() { return chain; }, addClass() { return chain; }, show() { return chain; },
+      attr(name, value) { element.attrs = { ...element.attrs, [name]: value }; return chain; },
+      removeAttr() { return chain; },
+      find() { return chain; }, scrollLeft() { return 0; }, scrollTop() { return 0; }
     };
     return chain;
   }
   $.ajax = options => { ajaxCalls.push(options); };
   const context = vm.createContext({
-    document, navigator: { userAgent: "Test", platform: "Test" }, $, URL, Response,
+    document, location: { hash }, navigator: { userAgent: "Test", platform: "Test" }, $, URL, Response,
+    DataTable: { isDataTable: () => false },
     AbortController, structuredClone, console: { error: (...args) => errors.push(args) },
     setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { fn, delay }); return id; },
     clearTimeout(id) { timers.delete(id); },
@@ -45,10 +53,10 @@ function setup(sequence, provider = "liveres", messages = false, { local = false
     vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), context, { filename: file });
   const viewer = messages ? new context.Messages.AjaxViewer(false, 1, "fixture-event") :
     new context.LiveResults.AjaxViewer(local, competitionId, "en", "classes", "", "", "",
-      "", { _NOCLASSESYET: "No classes" }, false, false, "auto", "", [], false, "",
+      "", resources, false, single, "auto", "", [], false, "",
       provider === "emma", provider === "time4o");
   viewer.isCompToday = () => true;
-  return { viewer, elements, timers, calls, errors, ajaxCalls };
+  return { viewer, elements, timers, calls, errors, ajaxCalls, events, context };
 }
 
 for (const provider of ["liveres", "time4o", "emma"]) {
@@ -177,19 +185,24 @@ test("message-page classes use the same Time4o adapter before the existing runne
   assert.equal(runnerCalls, 2);
 });
 
-test("initial and polling club URLs use the correct provider endpoint on localhost and remotely", () => {
+test("initial and polling club URLs use the correct provider endpoint on localhost and remotely", async () => {
   for (const local of [false, true]) {
     for (const provider of ["liveres", "time4o", "emma"]) {
-      const { viewer, ajaxCalls } = setup([], provider, false, { local, competitionId: "10002" });
+      const body = provider === "time4o" ? { data: [] } : { status: "OK", results: [] };
+      const { viewer, calls } = setup([
+        Response.json(body, { headers: { ETag: '"club"' } }),
+        new Response(null, { status: 304, headers: { "X-LiveResults-Poll-After": "0" } })
+      ], provider, false, { local, competitionId: "10002" });
       viewer.isMultiDayEvent = local;
-      viewer.viewClubResults("Heming Orientering");
-      viewer.currentTable = {};
-      viewer.checkForClubUpdate();
-      assert.equal(ajaxCalls.length, 2);
-      for (const request of ajaxCalls) {
+      viewer.activeClasses = [];
+      viewer.updateClubResults = () => {};
+      await viewer.viewClubResults("Heming Orientering");
+      await viewer.loadResultView();
+      assert.equal(calls.length, 2);
+      for (const request of calls) {
         const url = new URL(request.url, "http://localhost/");
         if (provider === "liveres") {
-          assert.equal(url.host, local ? "localhost" : "api.liveres.live");
+          assert.equal(url.host, local ? "fixture.example" : "api.liveres.live");
           assert.equal(url.pathname, local ? "/api/api.php" : "/api.php");
           assert.equal(url.searchParams.get("comp"), "10002");
           assert.equal(url.searchParams.get("method"), "getclubresults");
@@ -206,7 +219,344 @@ test("initial and polling club URLs use the correct provider endpoint on localho
           assert.equal(url.searchParams.get("club"), "Heming Orientering");
         }
       }
-      assert.equal(new URL(ajaxCalls[0].url, "http://localhost/").searchParams.has("last_hash"), false);
+      assert.equal(new URL(calls[0].url, "http://localhost/").searchParams.has("last_hash"), false);
+      assert.equal(calls[1].headers["If-None-Match"], provider === "time4o" ? "club" : '"club"');
     }
   }
+});
+
+test("navigation aborts late results; cached revisits still render and pause permits initial loads", async () => {
+  let release;
+  const late = new Promise(resolve => { release = resolve; });
+  const body = name => ({ status: "OK", className: name, results: [], splitcontrols: [] });
+  const { viewer, calls, timers } = setup([
+    late, Response.json(body("B"), { headers: { ETag: '"b"' } }),
+    new Response(null, { status: 304, headers: { "X-LiveResults-Poll-After": "0" } }),
+    Response.json(body("C"))
+  ]);
+  const rendered = [];
+  viewer.updateClassResults = data => rendered.push(data.className);
+  const old = viewer.chooseClass("A");
+  const current = viewer.chooseClass("B");
+  release(Response.json(body("A")));
+  await Promise.all([old, current]);
+  assert.deepEqual(rendered, ["B"]);
+  assert.equal(calls[0].signal.aborted, true);
+  await viewer.chooseClass("B");
+  assert.deepEqual(rendered, ["B", "B"]);
+  viewer.setAutomaticUpdate(false);
+  await viewer.chooseClass("C");
+  assert.deepEqual(rendered, ["B", "B", "C"]);
+  assert.equal(timers.size, 0);
+});
+
+test("LiveRes class-change checks stay inside the source, update indicators and retry result failures", async () => {
+  const body = { status: "OK", className: "A", results: [{ name: "one", status: 0 }], splitcontrols: [], lastchanged: 1, active: 1 };
+  const changes = (lastchanged, active) => ({ status: "OK", active, lastchanged: [{ class: "A", lastchanged }] });
+  const { viewer, calls, timers, elements } = setup([
+    Response.json(body, { headers: { "X-LiveResults-Poll-After": "10" } }),
+    Response.json(changes(1, 0), { headers: { "X-LiveResults-Poll-After": "20" } }),
+    Response.json(changes(2, 0)),
+    new Response("", { status: 503, headers: { "Retry-After": "90" } }),
+    Response.json(changes(2, 0)),
+    Response.json({ ...body, lastchanged: 2 }, { headers: { "X-LiveResults-Poll-After": "0" } })
+  ]);
+  const rendered = [];
+  viewer.updateClassResults = data => rendered.push(data.results.length);
+  viewer.handleUpdateClassResults = data => rendered.push(data.results.length);
+  await viewer.chooseClass("A");
+  await viewer.loadResultView();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(rendered, [1]);
+  assert.equal(viewer.updateInterval, 20000);
+  assert.match(elements.get("#liveIndicator").value, /notLiveClient/);
+  await viewer.loadResultView();
+  assert.equal(viewer.resultError.httpStatus, 503);
+  assert.equal([...timers.values()][0].delay, 90000);
+  await viewer.loadResultView();
+  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get("method")), [
+    "getclassresults", "getclasseslastchanged", "getclasseslastchanged", "getclassresults",
+    "getclasseslastchanged", "getclassresults"
+  ]);
+  assert.deepEqual(rendered, [1, 1]);
+  assert.equal(viewer.resultFailures, 0);
+  assert.equal(timers.size, 0);
+});
+
+test("managed class polling survives predicted-time updates for inactive classes", async () => {
+  const { viewer, timers } = setup([
+    Response.json({ status: "OK", className: "A", results: [], splitcontrols: [] },
+      { headers: { "X-LiveResults-Poll-After": "10" } })
+  ]);
+  viewer.updateClassResults = () => {};
+  await viewer.chooseClass("A");
+  const timer = viewer.resUpdateTimeout;
+  assert.ok(timers.has(timer));
+  viewer.updatePredictedTimes();
+  assert.ok(timers.has(timer));
+  // Unmanaged legacy views keep the original inactive-class gate.
+  viewer.stopResultView();
+  viewer.resultView = null;
+  viewer.resUpdateTimeout = 99;
+  timers.set(99, { fn() {}, delay: 1 });
+  viewer.updatePredictedTimes();
+  assert.equal(timers.has(99), false);
+});
+
+test("result failures use localized page resources", async () => {
+  const resources = { _RESULTSLOADFAILED: "Kunne ikke laste resultater",
+    _RESULTSUPDATEFAILED: "Kunne ikke oppdatere resultater", _UPDATEERROR: "Feil" };
+  const { viewer, elements } = setup([new Response("", { status: 500 })], "liveres", false, { resources });
+  await viewer.chooseClass("A");
+  assert.equal(elements.get("#").value, "Kunne ikke laste resultater");
+  assert.equal(elements.get("#updateinterval").value, "Feil");
+  assert.equal(elements.get("#updateinterval").attrs.title, "Kunne ikke oppdatere resultater");
+  const fallback = setup([new Response("", { status: 500 })], "liveres", false, { resources: {} });
+  await fallback.viewer.chooseClass("A");
+  assert.equal(fallback.elements.get("#").value, "Failed to load results");
+});
+
+test("Time4o result Date headers correct the server clock on the first load of a view", async () => {
+  const { viewer } = setup([], "time4o");
+  const now = Date.now();
+  const metas = [{ pollAfterMs: 10, serverDate: now - 10000, receivedAt: now },
+    { pollAfterMs: 10, serverDate: now - 30000, receivedAt: now }];
+  viewer.activeClasses = [{ id: "1", className: "A" }];
+  viewer.resultsSource = { getClassResults: async () => ({ changed: true,
+    data: { status: "OK", className: "A", results: [], splitcontrols: [] }, meta: metas.shift() }) };
+  viewer.updateClassResults = () => {};
+  viewer.handleUpdateClassResults = () => {};
+  await viewer.chooseClass("A");
+  assert.equal(viewer.serverTimeDiff, 9500);
+  await viewer.loadResultView();
+  assert.equal(viewer.serverTimeDiff, 9500);
+});
+
+test("single-view startup ignores an existing hash while later hash navigation still works", () => {
+  for (const single of [true, false]) {
+    const { viewer, events } = setup([], "liveres", false, { single, hash: "#Other" });
+    const chosen = [];
+    viewer.chooseClass = name => chosen.push(name);
+    events.ready.forEach(fn => fn());
+    assert.deepEqual(chosen, single ? [] : ["Other"]);
+    viewer.curClassName = "Explicit";
+    events.hashchange.forEach(fn => fn());
+    assert.deepEqual(chosen, single ? ["Other"] : ["Other", "Other"]);
+  }
+});
+
+test("Time4o waits for class metadata before requesting a selected class", async () => {
+  let release;
+  const classes = new Promise(resolve => { release = resolve; });
+  const { viewer } = setup([], "time4o");
+  const operations = [];
+  viewer.resultsSource = {
+    getClasses: () => classes,
+    getClassResults: async options => {
+      operations.push(options);
+      return { changed: true, data: { status: "OK", className: "A", results: [], splitcontrols: [] },
+        meta: { pollAfterMs: 0 } };
+    }
+  };
+  viewer.updateClassResults = () => {};
+  const pending = viewer.chooseClass("A");
+  assert.equal(operations.length, 0);
+  release({ data: { classes: [{ id: "42", className: "A" }] } });
+  await pending;
+  assert.equal(operations[0].classId, "42");
+  assert.equal(operations[0].classes[0].className, "A");
+});
+
+test("class structural changes and empty results rebuild the table while preserving its state", async () => {
+  const body = (results, splitcontrols) => ({ status: "OK", className: "A", results, splitcontrols });
+  const { viewer } = setup([
+    Response.json(body([{ bib: 1, status: 0 }], [])),
+    Response.json(body([{ bib: 1, status: 0 }], [{ code: 31 }])),
+    Response.json(body([], []))
+  ]);
+  let rebuilt = 0;
+  let destroyed = 0;
+  let restored = 0;
+  function table() {
+    const columns = () => ({ visible: () => ({ toArray: () => [true] }), count: () => 1 });
+    return {
+      columns, column: () => ({ visible: () => { restored++; } }),
+      settings: () => [{ aoColumns: [{ sName: "name" }] }],
+      table: () => ({ container: () => ({}) }),
+      order(value) { return value ? { draw() {} } : [[0, "asc"]]; },
+      destroy() { destroyed++; }
+    };
+  }
+  viewer.updateClassResults = data => {
+    rebuilt++;
+    viewer.currentTable = data.results.length ? table() : null;
+  };
+  viewer.handleUpdateClassResults = () => assert.fail("Structural changes must rebuild");
+  await viewer.chooseClass("A");
+  await viewer.loadResultView();
+  await viewer.loadResultView();
+  assert.equal(rebuilt, 3);
+  assert.equal(destroyed, 2);
+  assert.equal(restored, 1);
+});
+
+test("class results remove the empty-state message when runners appear", async () => {
+  const body = results => ({ status: "OK", className: "A", results, splitcontrols: [] });
+  const { viewer, elements, context } = setup([
+    Response.json(body([])), Response.json(body([{ status: 0 }]))
+  ]);
+  viewer.resultsDiv = "result";
+  viewer.updateClassResults = data => {
+    if (!data.results.length)
+      context.$("#result").html("No runners");
+    else
+      assert.equal(elements.get("#result").value, "");
+  };
+  await viewer.chooseClass("A");
+  await viewer.loadResultView();
+});
+
+test("structural changes restore column visibility and sorting by name rather than position", async () => {
+  const body = splitcontrols => ({ status: "OK", className: "A", results: [{ status: 0 }], splitcontrols });
+  const { viewer } = setup([Response.json(body([])), Response.json(body([{ code: 31 }]))]);
+  let rebuilt;
+  function makeTable(names) {
+    const restored = {};
+    return {
+      restored,
+      columns: () => ({ visible: () => ({ toArray: () => [true, false] }) }),
+      column: index => ({ visible: value => { restored[names[index]] = value; } }),
+      settings: () => [{ aoColumns: names.map(sName => ({ sName })) }],
+      table: () => ({ container: () => ({}) }),
+      order(value) { if (!value) return [[0, "desc"]]; this.restoredOrder = value; return this; },
+      draw() {}, destroy() {}
+    };
+  }
+  viewer.updateClassResults = data => {
+    rebuilt = makeTable(data.splitcontrols.length ? ["split", "finish", "status"] : ["finish", "status"]);
+    viewer.currentTable = rebuilt;
+  };
+  await viewer.chooseClass("A");
+  await viewer.loadResultView();
+  assert.equal(rebuilt.restored.finish, true);
+  assert.equal(rebuilt.restored.status, false);
+  assert.equal(rebuilt.restored.split, undefined);
+  assert.equal(rebuilt.restoredOrder[0][0], 1);
+  assert.equal(rebuilt.restoredOrder[0][1], "desc");
+});
+
+test("failed incremental rendering retries the cached 304 snapshot", async () => {
+  const body = name => ({ status: "OK", className: "A", results: [{ name, status: 0 }], splitcontrols: [] });
+  const { viewer } = setup([
+    Response.json(body("one"), { headers: { ETag: '"one"' } }),
+    Response.json(body("two"), { headers: { ETag: '"two"' } }),
+    new Response(null, { status: 304, headers: { "X-LiveResults-Poll-After": "0" } })
+  ]);
+  viewer.updateClassResults = () => {};
+  let calls = 0;
+  viewer.handleUpdateClassResults = data => {
+    calls++;
+    if (calls === 1)
+      throw new Error("render failed");
+    assert.equal(data.results[0].name, "two");
+  };
+  await viewer.chooseClass("A");
+  await viewer.loadResultView();
+  assert.ok(viewer.resultError);
+  await viewer.loadResultView();
+  assert.equal(calls, 2);
+  assert.equal(viewer.resultError, null);
+});
+
+test("deferred animation work cannot revive an obsolete selection", async () => {
+  const { viewer, timers } = setup([]);
+  viewer.animating = true;
+  viewer.chooseClass("old");
+  assert.equal(timers.size, 1);
+  viewer.viewClubResults("new");
+  assert.equal(timers.size, 1);
+  assert.equal(viewer.curClubName, "new");
+  assert.equal(viewer.curClassName, null);
+});
+
+test("Time4o re-renders cached entries after timezone metadata changes on a 304", async () => {
+  const { viewer } = setup([
+    Response.json(responses.time4oEntries.body, { headers: { ETag: '"entries"' } }),
+    new Response(null, { status: 304, headers: { "X-LiveResults-Poll-After": "0" } })
+  ], "time4o");
+  viewer.activeClasses = viewer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+  const starts = [];
+  viewer.updateClassResults = data => starts.push(data.results[0].start);
+  viewer.handleUpdateClassResults = data => starts.push(data.results[0].start);
+  await viewer.chooseClass("Fixture Open");
+  viewer.timeZone = "UTC";
+  await viewer.loadResultView();
+  assert.equal(starts.length, 2);
+  assert.equal(starts[0] - starts[1], 360000);
+});
+
+test("club split-column changes rebuild instead of updating an incompatible table", async () => {
+  const body = numSplits => ({ status: "OK", clubName: "Club", numSplits, results: [] });
+  const { viewer } = setup([Response.json(body(0)), Response.json(body(2))]);
+  const rendered = [];
+  viewer.updateClubResults = data => rendered.push(data.numSplits);
+  viewer.handleUpdateClubResults = () => assert.fail("Changed split columns require rebuilding");
+  await viewer.viewClubResults("Club");
+  await viewer.loadResultView();
+  assert.deepEqual(rendered, [0, 2]);
+});
+
+test("legacy special-view replies cannot overwrite a subsequently selected class", async () => {
+  const { viewer, ajaxCalls } = setup([
+    Response.json({ status: "OK", className: "A", results: [], splitcontrols: [] })
+  ]);
+  const rendered = [];
+  viewer.updateClassResults = data => rendered.push(data.className);
+  viewer.chooseClass("course::1");
+  assert.equal(ajaxCalls.length, 1);
+  await viewer.chooseClass("A");
+  ajaxCalls[0].success({ status: "OK", className: "course::1", results: [] }, "success", {});
+  assert.deepEqual(rendered, ["A"]);
+});
+
+test("pause aborts an in-flight result and resume loads the selected view again", async () => {
+  let releaseOld;
+  const oldResponse = new Promise(resolve => { releaseOld = resolve; });
+  const body = name => ({ status: "OK", className: "A", results: [{ name, status: 0 }], splitcontrols: [] });
+  const { viewer, calls } = setup([
+    oldResponse, Response.json(body("new"), { headers: { "X-LiveResults-Poll-After": "0" } })
+  ]);
+  const rendered = [];
+  viewer.updateClassResults = data => rendered.push(data.results[0].name);
+  viewer.updateClassList = () => Promise.resolve();
+  viewer.updateLastPassings = () => {};
+  const old = viewer.chooseClass("A");
+  viewer.setAutomaticUpdate(false);
+  viewer.setAutomaticUpdate(true);
+  releaseOld(Response.json(body("old")));
+  await old;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls[0].signal.aborted, true);
+  assert.deepEqual(rendered, ["new"]);
+});
+
+test("pause and resume retain a navigation deferred by animation", async () => {
+  const { viewer, timers } = setup([
+    Response.json({ status: "OK", className: "A", results: [], splitcontrols: [] },
+      { headers: { "X-LiveResults-Poll-After": "0" } })
+  ]);
+  const rendered = [];
+  viewer.updateClassResults = data => rendered.push(data.className);
+  viewer.updateClassList = () => Promise.resolve();
+  viewer.updateLastPassings = () => {};
+  viewer.animating = true;
+  viewer.chooseClass("A");
+  viewer.setAutomaticUpdate(false);
+  viewer.setAutomaticUpdate(true);
+  viewer.animating = false;
+  const [id, timer] = [...timers][0];
+  timers.delete(id);
+  timer.fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(rendered, ["A"]);
 });
