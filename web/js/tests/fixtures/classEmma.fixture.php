@@ -47,8 +47,6 @@ class Emma
 	function numberOfRunners() { return $this->read(__FUNCTION__, array(array('num' => $this->data['count']))); }
 	function numberOfStartedRunners() { return $this->read(__FUNCTION__, array(array('num' => 1))); }
 	function numberOfFinishedRunners() { return $this->read(__FUNCTION__, array(array('num' => 1))); }
-	function getClassLastChanged($class) { return $this->read(__FUNCTION__, $this->data['timestamp']); }
-	function getClassesLastChanged() { return $this->read(__FUNCTION__, array(array('class' => 'Fixture Open', 'lastchanged' => $this->data['timestamp']))); }
 	function getAllSplitsForClass($class) { return $this->read(__FUNCTION__, in_array($class, array('Fixture Open', 'Fixture Relay-1')) ? $this->rows() : array()); }
 	function getAllSplitsForCourse($course) { return $this->read(__FUNCTION__, $this->rows()); }
 	function getClubResults($club) { return $this->read(__FUNCTION__, $this->rows()); }
@@ -73,11 +71,9 @@ class Emma
 		return $this->read(__FUNCTION__, $rows);
 	}
 
-	function getLastPassings($limit, $since, $dbid, $control = 0, $v2 = false)
+	function getLastPassings($limit, $since, $dbid, $control = 0)
 	{
-		$this->read(__FUNCTION__, $v2 ? array($limit, $since, $dbid, $control, true) : array($limit, $since, $dbid));
-		if (!$v2)
-			return $since === null && !$this->data['deleted'] ? array($this->passing()) : array();
+		$this->read(__FUNCTION__, array($limit, $since, $dbid, $control));
 		return $this->passingBatch($limit, $since, $dbid, $control, false);
 	}
 
@@ -117,14 +113,12 @@ class Emma
 		return array_slice($rows, 0, $limit);
 	}
 
-	function getRadioPassings($code, $cursor, $limit, $dbid = 0, $control = 0, $v2 = false, $minBib = null, $maxBib = null)
+	function getRadioPassings($code, $cursor, $limit, $dbid = 0, $control = 0, $minBib = null, $maxBib = null)
 	{
-		$this->read(__FUNCTION__, $v2 ? array($code, $cursor, $limit, $dbid, $control, true) : array($code, $cursor, $limit));
-		if ($v2)
-			return $this->passingBatch($limit, $cursor, $dbid, $control, true, $minBib, $maxBib);
-		if ($code == -2 && ($minBib !== null || $maxBib !== null))
+		$this->read(__FUNCTION__, array($code, $cursor, $limit, $dbid, $control));
+		if ($code == -2)
 			return $this->passingBatch(PHP_INT_MAX, null, 0, 0, true, $minBib, $maxBib);
-		return $this->data['deleted'] || ($code != -2 && $cursor === $this->data['timestamp']) ? array() : array($this->passing());
+		return $this->passingBatch($limit, $cursor, $dbid, $control, true, $minBib, $maxBib);
 	}
 
 	function getRankForSplitInClass($class, $control, $time) { return array('rank' => 0, 'bestTime' => $time); }

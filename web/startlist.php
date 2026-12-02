@@ -42,7 +42,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 	<script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-5"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.radio.js?v=20261201-5"></script>
-	<script src="js/liveresults.source.js?v=20261201-5"></script>
+	<script src="js/liveresults.source.js?v=20261201-6"></script>
 	<script language="javascript" type="text/javascript">
 		var res = null;
 		var Resources = null;

@@ -23,7 +23,7 @@ function validPassingCursor()
 $jsonReadMethods = array(
 	'getlastpassings', 'getclasses', 'getclubresults', 'getsplitcontrols',
 	'getclassresults', 'getrelayresults', 'getclasscoursesplits', 'getrunners',
-	'getplainresults', 'getstartlist', 'getclasseslastchanged'
+	'getplainresults', 'getstartlist'
 );
 if (liveResultsPreflight($jsonReadMethods))
 	return;
@@ -52,8 +52,6 @@ else if ($_GET['method'] == 'getsplitcontrols')
 	$refreshTime = 0;
 else if ($_SERVER['HTTP_HOST'] == 'localhost' || $_SERVER['SERVER_NAME'] == 'localhost')
 	$refreshTime = 2;
-else if ($_GET['method'] == 'getclasseslastchanged')
-	$refreshTime = 5;
 else
 	$refreshTime = 5;
 
@@ -145,35 +143,26 @@ if ($_GET['method'] == 'getcompetitions') {
 } elseif ($_GET['method'] == 'getlastpassings') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime);
-	$cursorV2 = isset($_GET['cursor_v2']) && $_GET['cursor_v2'] === '1';
-	if ($cursorV2 && !validPassingCursor()) {
+	if (!validPassingCursor()) {
 		liveResultsJsonError('Invalid passing cursor');
 		return;
 	}
 	$since = (isset($_GET['since']) && strlen($_GET['since']) > 0) ? $_GET['since'] : null;
-	// Validate $since to prevent SQL injection: accept only valid datetime strings
-	if ($since !== null && strtotime($since) === false)
-		$since = null;
 	if ($since !== null)
 		$since = mysqli_real_escape_string($currentComp->m_Conn, $since);
 	$sinceDbid = isset($_GET['since_dbid']) ? intval($_GET['since_dbid']) : 0;
 	$sinceControl = isset($_GET['since_control']) ? intval($_GET['since_control']) : 0;
 	$isDelta = ($since !== null);
-	$lastPassings = $cursorV2
-		? $currentComp->getLastPassings($isDelta ? 20 : 3, $since, $sinceDbid, $sinceControl, true)
-		: $currentComp->getLastPassings($isDelta ? 20 : 3, $isDelta ? $since : null, $sinceDbid);
-	if (!$cursorV2 && $isDelta && count($lastPassings) === 0 && !liveResultsConditionalRequest()) {
-		liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT}", false);
-	} else {
-		$first = true;
-		$ret = "";
-		$newSince = $since ?? "";
-		$newSinceDbid = $sinceDbid;
-		$newSinceControl = $sinceControl;
-		foreach ((array)$lastPassings as $pass) {
-			if (!$first)
-				$ret .= ",$br";
-			$ret .= "{\"passtime\": \"" . date("H:i:s", strtotime($pass['Changed'])) . "\",
+	$lastPassings = $currentComp->getLastPassings($isDelta ? 20 : 3, $since, $sinceDbid, $sinceControl);
+	$first = true;
+	$ret = "";
+	$newSince = $since ?? "";
+	$newSinceDbid = $sinceDbid;
+	$newSinceControl = $sinceControl;
+	foreach ((array)$lastPassings as $pass) {
+		if (!$first)
+			$ret .= ",$br";
+		$ret .= "{\"passtime\": \"" . date("H:i:s", strtotime($pass['Changed'])) . "\",
 					\"runnerName\": \"" . $pass['Name'] . "\",
 					\"bib\": \"" . $pass['bib'] . "\",
 					\"class\": \"" . $pass['class'] . "\",
@@ -182,25 +171,18 @@ if ($_GET['method'] == 'getcompetitions') {
 					\"status\" : " . $pass['Status'] . ", 
 					\"place\": " . $pass['place'] . ",
 					\"time\": \"" . formatTime($pass['Time'], $pass['Status'], $RunnerStatus) . "\"";
-			if ($cursorV2)
-				$ret .= ", \"cursor_time\": " . json_encode($pass['Changed']) . ", \"cursor_dbid\": " . intval($pass['dbid']) . ", \"cursor_control\": " . intval($pass['Control']);
-			$ret .= " }";
-			// Advance cursor to the lexicographically largest (changed, dbid) in the result set
-			$passTs = strtotime($pass['Changed']);
-			$curTs  = strtotime($newSince);
-			$advance = $cursorV2
-				? ($newSince === '' || array($pass['Changed'], intval($pass['dbid']), intval($pass['Control'])) > array($newSince, $newSinceDbid, $newSinceControl))
-				: ($passTs > $curTs || ($passTs === $curTs && intval($pass['dbid']) > $newSinceDbid));
-			if ($advance) {
-				$newSince    = $pass['Changed'];
-				$newSinceDbid = intval($pass['dbid']);
-				$newSinceControl = intval($pass['Control']);
-			}
-			$first = false;
+		$ret .= ", \"cursor_time\": " . json_encode($pass['Changed']) . ", \"cursor_dbid\": " . intval($pass['dbid']) . ", \"cursor_control\": " . intval($pass['Control']);
+		$ret .= " }";
+		// Initial snapshots are newest-first, so track the largest tuple independently of row order.
+		$advance = $newSince === '' || array($pass['Changed'], intval($pass['dbid']), intval($pass['Control'])) > array($newSince, $newSinceDbid, $newSinceControl);
+		if ($advance) {
+			$newSince    = $pass['Changed'];
+			$newSinceDbid = intval($pass['dbid']);
+			$newSinceControl = intval($pass['Control']);
 		}
-		$controlField = $cursorV2 ? ", \"since_control\": $newSinceControl" : "";
-		liveResultsSendJson("{ \"status\": \"OK\",$br \"passings\": [$br$ret$br],$br \"since\": \"" . $newSince . "\", \"since_dbid\": $newSinceDbid$controlField, \"rt\": $RT}");
+		$first = false;
 	}
+	liveResultsSendJson("{ \"status\": \"OK\",$br \"passings\": [$br$ret$br],$br \"since\": \"" . $newSince . "\", \"since_dbid\": $newSinceDbid, \"since_control\": $newSinceControl, \"rt\": $RT}");
 } elseif ($_GET['method'] == 'getclasses') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime);
@@ -249,15 +231,8 @@ if ($_GET['method'] == 'getcompetitions') {
 	foreach ($numberOfFinishedRunners as $numfinrun)
 		$retnum .= ",\"numberOfFinishedRunners\": \"" . $numfinrun['num'] . "\"";
 
-	$hash = MD5($ret . $retnum . $infoText);
-
-	if (liveResultsLegacyHashMatches($hash))
-		liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT}", false);
-	else {
-		liveResultsSendJson("{ \"status\": \"OK\", \"classes\" : [$br$ret$br], \"courses\": [" . $retcourses . "], \"infotext\" : \"" . $infoText . "\""
-			. ",$retnum"
-			. ",$br \"hash\": \"" . $hash . "\", \"rt\": $RT}");
-	}
+	liveResultsSendJson("{ \"status\": \"OK\", \"classes\" : [$br$ret$br], \"courses\": [" . $retcourses . "], \"infotext\" : \"" . $infoText . "\""
+		. ",$retnum,$br \"rt\": $RT}");
 } elseif ($_GET['method'] == 'getclubresults') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime);
@@ -337,14 +312,8 @@ if ($_GET['method'] == 'getcompetitions') {
 		$first = false;
 	}
 
-	$hash = MD5($ret);
-	if (liveResultsLegacyHashMatches($hash)) {
-		liveResultsSendJson("{\"status\": \"NOT MODIFIED\", \"rt\": $RT}", false);
-	} else {
-		liveResultsSendJson("{\"status\": \"OK\",$br \"clubName\": \"" . $club . "\", \"numSplits\": $maxSplits"
-			. ",$br \"results\": [$br$ret$br]"
-			. ",$br \"hash\": \"" . $hash . "\", \"rt\": $RT}");
-	}
+	liveResultsSendJson("{\"status\": \"OK\",$br \"clubName\": \"" . $club . "\", \"numSplits\": $maxSplits"
+		. ",$br \"results\": [$br$ret$br],$br \"rt\": $RT}");
 } elseif ($_GET['method'] == 'getsplitcontrols') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime);
@@ -358,13 +327,7 @@ if ($_GET['method'] == 'getcompetitions') {
 		$first = false;
 	}
 	$splitJSON .= "$br]";
-	$hash = MD5($splitJSON);
-	if (liveResultsLegacyHashMatches($hash)) {
-		liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT}", false);
-	} else {
-		liveResultsSendJson("{ \"status\": \"OK\",$br \"splitcontrols\": $splitJSON"
-			. ",$br \"hash\": \"" . $hash . "\", \"rt\": $RT}");
-	}
+	liveResultsSendJson("{ \"status\": \"OK\",$br \"splitcontrols\": $splitJSON,$br \"rt\": $RT}");
 } elseif ($_GET['method'] == 'deleteradiocontrol') {
 	insertHeader(1, false);
 	if (!isset($_GET['comp']))
@@ -429,7 +392,6 @@ if ($_GET['method'] == 'getcompetitions') {
 	$isActive = $currentComp->IsCompActive();
 	$RT = insertHeader($refreshTime);
 	$courseName = "";
-	$lastchanged = 0;
 	if (strpos($class, 'course::') === 0) {
 		$course = substr($class, 8);
 		$res = courseResults($course);
@@ -439,8 +401,6 @@ if ($_GET['method'] == 'getcompetitions') {
 			$courseName = "Løype " . $course;
 	} else {
 		$res = classresults($class, false);
-		$lastchanged = strtotime($currentComp->getClassLastChanged($class));
-		$lastchanged = ($lastchanged == null ? 0 : $lastchanged);
 	}
 
 	$ret = $res[0];
@@ -450,17 +410,12 @@ if ($_GET['method'] == 'getcompetitions') {
 	$lengthStr = lengthToStr($lengthMin, $lengthMax);
 	$infoText = $currentComp->InfoText();
 
-	$hash = MD5($ret . $infoText);
-	if (liveResultsLegacyHashMatches($hash)) {
-		liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT, \"active\": $isActive}", false);
-	} else {
-		$body = "{ \"status\": \"OK\",$br \"className\": \"" . $class . "\",$br \"distance\": \"" . $lengthStr . "\",$br \"splitcontrols\": $splitJSON,$br ";
-		if ($courseName != "")
-			$body .= "\"courseName\": \"" . $courseName . "\",$br ";
-		$body .= "\"results\": [$br$ret$br],$br ";
-		$body .= "\"lastchanged\": " . $lastchanged . ",$br \"infotext\": \"$infoText\",$br \"hash\": \"" . $hash . "\", \"rt\": $RT, \"active\": $isActive}";
-		liveResultsSendJson($body);
-	}
+	$body = "{ \"status\": \"OK\",$br \"className\": \"" . $class . "\",$br \"distance\": \"" . $lengthStr . "\",$br \"splitcontrols\": $splitJSON,$br ";
+	if ($courseName != "")
+		$body .= "\"courseName\": \"" . $courseName . "\",$br ";
+	$body .= "\"results\": [$br$ret$br],$br ";
+	$body .= "\"infotext\": \"$infoText\", \"rt\": $RT, \"active\": $isActive}";
+	liveResultsSendJson($body);
 } elseif ($_GET['method'] == 'getrelayresults') {
 	$class = $_GET['class'];
 	$currentComp = new Emma($_GET['comp']);
@@ -478,13 +433,7 @@ if ($_GET['method'] == 'getcompetitions') {
 		}
 	} while ($res[0] != "");
 
-	$hash = MD5($ret);
-	if (liveResultsLegacyHashMatches($hash)) {
-		liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT}", false);
-	} else {
-		liveResultsSendJson("{ \"status\": \"OK\",$br \"className\": \"" . $class . "\",$br \"legs\": " . ($leg - 1) . ", \"relayresults\": [$br$ret$br]"
-			. ",$br \"hash\": \"" . $hash . "\", \"rt\": $RT}");
-	}
+	liveResultsSendJson("{ \"status\": \"OK\",$br \"className\": \"" . $class . "\",$br \"legs\": " . ($leg - 1) . ", \"relayresults\": [$br$ret$br],$br \"rt\": $RT}");
 } elseif ($_GET['method'] == 'getclasscoursesplits') {
 	$class = $_GET['class'];
 	$course = $_GET['course'];
@@ -573,9 +522,8 @@ if ($_GET['method'] == 'getcompetitions') {
 		$lengthStr = lengthToStr($lengthMin, $lengthMax);
 		$ret .= "{\"className\": \"$className\", \"distance\": \"" . $lengthStr . "\", \"results\": [" . $res[0] . "]}";
 	}
-	$hash = MD5($ret);
 	liveResultsSendJson("{ \"status\": \"OK\",$br \"className\": \"plainresults" . $classNameAdd . "\",$br \"results\": [$br$ret$br]"
-		. ",$br \"hash\": \"" . $hash . "\", \"rt\": $RT}");
+		. ",$br \"rt\": $RT}");
 } elseif ($_GET['method'] == 'getstartlist') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime);
@@ -607,9 +555,8 @@ if ($_GET['method'] == 'getcompetitions') {
 		$lengthStr = lengthToStr($lengthMin, $lengthMax);
 		$ret .= "{\"className\": \"$className\", \"distance\": \"" . $lengthStr . "\", \"results\": [" . $retClass . "]}";
 	}
-	$hash = MD5($ret);
 	liveResultsSendJson("{ \"status\": \"OK\",$br \"className\": \"startlist\",$br \"results\": [$br$ret$br]"
-		. ",$br \"hash\": \"" . $hash . "\", \"rt\": $RT}");
+		. ",$br \"rt\": $RT}");
 } elseif ($_GET['method'] == 'gettestresults') {
 	$RT = insertHeader($refreshTime, false);
 	if (isset($_GET['name']))
@@ -634,26 +581,6 @@ if ($_GET['method'] == 'getcompetitions') {
 	$hash = MD5($ret);
 	echo ("{ \"status\": \"OK\", \"results\": [$ret]");
 	echo (", \"hash\": \"" . $hash . "\", \"rt\": $RT}");
-} elseif ($_GET['method'] == 'getclasseslastchanged') {
-	$currentComp = new Emma($_GET['comp']);
-	$RT = insertHeader($refreshTime); //
-	$classupdates = $currentComp->getClassesLastChanged();
-	$isActive = $currentComp->IsCompActive();
-	$first = true;
-	$ret = "";
-	foreach ((array)$classupdates as $update) {
-		if (!$first)
-			$ret .= ",";
-		$ret .= "{\"class\": \"" . $update['class'] . "\", \"lastchanged\": " . strtotime($update['lastchanged']) . "}";
-		$first = false;
-	}
-	$hash = MD5($ret . $isActive);
-	if (liveResultsLegacyHashMatches($hash))
-		liveResultsSendJson("{ \"status\": \"NOT MODIFIED\", \"rt\": $RT, \"active\": $isActive}", false);
-	else {
-		liveResultsSendJson("{\"status\": \"OK\", \"lastchanged\": [$ret]"
-			. ", \"hash\": \"" . $hash . "\", \"rt\": $RT, \"active\": $isActive}");
-	}
 } elseif (isset($_GET['method']) && $_GET['method'] == 'getecarddiff') {
 	$currentComp = new Emma($_GET['comp']);
 	$RT = insertHeader($refreshTime, false);

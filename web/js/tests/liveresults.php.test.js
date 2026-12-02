@@ -115,29 +115,31 @@ test("isolated LiveRes PHP endpoints", {
     const changed = await source.getClasses();
     assert.equal(changed.changed, true);
     assert.equal(changed.data.courses[0].Name, "Renamed Course");
-    assert.equal(changed.data.hash, first.data.hash);
     assert.notEqual(changed.meta.etag, first.meta.etag);
   });
 
-  await t.test("class, club and change adapters independently revalidate actual PHP responses", async () => {
+  await t.test("class and club adapters independently revalidate actual PHP responses", async () => {
     const source = window.LiveResults.createSource({
       provider: "liveres", baseUrl: new URL("api.php", base).href, competitionId: "1", language: "en"
     });
     const operations = [
-      [() => source.getClassResults({ classId: "Fixture Open" }), 200, 200, "getClassChanges"],
-      [() => source.getClubResults({ clubId: "Fixture Club" }), 200, 304, undefined],
-      [() => source.getClassChanges(), 304, 304, undefined]
+      () => source.getClassResults({ classId: "Fixture Open" }),
+      () => source.getClubResults({ clubId: "Fixture Club" })
     ];
-    for (const [operation, firstStatus, status, validatedBy] of operations) {
+    for (const operation of operations) {
       const first = await operation();
-      assert.equal(first.meta.httpStatus, firstStatus);
-      assert.equal(first.changed, firstStatus === 200);
+      assert.equal(first.meta.httpStatus, 200);
+      assert.equal(first.changed, true);
       const unchanged = await operation();
-      assert.equal(unchanged.meta.httpStatus, status);
-      assert.equal(unchanged.meta.validatedBy, validatedBy);
+      assert.equal(unchanged.meta.httpStatus, 304);
       assert.equal(unchanged.changed, false);
       assert.deepEqual(unchanged.data, first.data);
     }
+    await setState({ splitName: "Renamed Radio" });
+    const changed = await source.getClassResults({ classId: "Fixture Open" });
+    assert.equal(changed.meta.httpStatus, 200);
+    assert.equal(changed.changed, true);
+    assert.equal(changed.data.splitcontrols[0].name, "Renamed Radio");
   });
 
   await t.test("special result adapters revalidate actual PHP representations", async () => {
@@ -161,11 +163,33 @@ test("isolated LiveRes PHP endpoints", {
     }
   });
 
+  await t.test("passing adapters use compound cursors against the actual PHP endpoints", async () => {
+    const source = window.LiveResults.createSource({
+      provider: "liveres", baseUrl: new URL("api.php", base).href,
+      radioBaseUrl: new URL("radioapi.php", base).href, competitionId: "1", language: "en"
+    });
+    for (const read of [
+      options => source.getLastPassings(options),
+      options => source.getRadioPassings({ code: 1000, ...options })
+    ]) {
+      const first = await read({});
+      assert.equal(first.data.passings.length, 1);
+      assert.deepEqual(first.cursor, { timestamp: initialState.timestamp, dbid: 1, control: 1000 });
+      const empty = await read({ cursor: first.cursor });
+      assert.equal(empty.meta.httpStatus, 200);
+      assert.deepEqual(empty.data.passings, []);
+      assert.deepEqual(empty.cursor, first.cursor);
+      const unchanged = await read({ cursor: first.cursor });
+      assert.equal(unchanged.meta.httpStatus, 304);
+      assert.equal(unchanged.changed, false);
+    }
+  });
+
   await t.test("all mapped read representations support unchanged HTTP responses", async () => {
     for (const [method, parameters, radio = false] of [
       ["getclasses", {}], ["getclassresults", { class: "Fixture Open", unformattedTimes: "true" }],
       ["getclubresults", { club: "Fixture Club", unformattedTimes: "true" }],
-      ["getrunners", {}], ["getclasseslastchanged", {}], ["getsplitcontrols", {}],
+      ["getrunners", {}], ["getsplitcontrols", {}],
       ["getrelayresults", { class: "Fixture Relay", unformattedTimes: "true" }],
       ["getplainresults", { unformattedTimes: "true" }], ["getstartlist", {}],
       ["getclassresults", { class: "course::1", unformattedTimes: "true" }],
@@ -182,11 +206,16 @@ test("isolated LiveRes PHP endpoints", {
       const unchanged = await request(method, parameters, { "If-None-Match": etag }, radio);
       assert.equal(unchanged.response.status, 304, method + unchanged.body);
       assert.equal(unchanged.body, "", method);
-      if (first.data.hash && !["getplainresults", "getstartlist"].includes(method) &&
-        (!radio || parameters.code === "-2")) {
+      if (method === "getrunners") {
         const legacy = await request(method, { ...parameters, last_hash: first.data.hash }, {}, radio);
         assert.equal(legacy.data.status, "NOT MODIFIED", method);
         assert.equal(legacy.response.headers.get("etag"), null, method);
+        const conditional = await request(method, { ...parameters, last_hash: first.data.hash },
+          { "If-None-Match": '"different"' }, radio);
+        assert.equal(conditional.response.status, 200);
+        assert.deepEqual(conditional.data, first.data);
+      } else {
+        assert.equal(first.data.hash, undefined, method);
       }
       if (method === "getsplitcontrols") {
         assert.equal(first.response.headers.get("cache-control"), "max-age=0");
@@ -196,16 +225,17 @@ test("isolated LiveRes PHP endpoints", {
   });
 
   await t.test("metadata and row changes invalidate complete representations", async () => {
-    for (const [method, parameters, change, unchangedLegacyHash] of [
-      ["getclasses", {}, { courseName: "Renamed Course" }, true],
-      ["getclasses", {}, { count: 2 }, false],
-      ["getclasses", {}, { updateFactor: 2 }, true],
-      ["getclassresults", { class: "Fixture Open" }, { splitName: "Renamed Radio" }, true],
-      ["getclassresults", { class: "Fixture Open" }, { infoText: "New Info" }, false],
-      ["getclassresults", { class: "Fixture Open" }, { active: 0 }, true],
-      ["getclassresults", { class: "Fixture Open" }, { runnerName: "Renamed Runner" }, false],
-      ["getclassresults", { class: "Fixture Open" }, { result: 120001 }, false],
-      ["getclassresults", { class: "Fixture Open" }, { deleted: true }, false]
+    for (const [method, parameters, change] of [
+      ["getclasses", {}, { courseName: "Renamed Course" }],
+      ["getclasses", {}, { count: 2 }],
+      ["getclasses", {}, { updateFactor: 2 }],
+      ["getclassresults", { class: "Fixture Open" }, { splitName: "Renamed Radio" }],
+      ["getclassresults", { class: "Fixture Open" }, { updateFactor: 2 }],
+      ["getclassresults", { class: "Fixture Open" }, { infoText: "New Info" }],
+      ["getclassresults", { class: "Fixture Open" }, { active: 0 }],
+      ["getclassresults", { class: "Fixture Open" }, { runnerName: "Renamed Runner" }],
+      ["getclassresults", { class: "Fixture Open" }, { result: 120001 }],
+      ["getclassresults", { class: "Fixture Open" }, { deleted: true }]
     ]) {
       await setState();
       const options = { ...parameters, unformattedTimes: "true" };
@@ -215,8 +245,6 @@ test("isolated LiveRes PHP endpoints", {
       assert.equal(changed.response.status, 200, JSON.stringify(change));
       assert.equal(changed.data.status, "OK");
       assert.notEqual(changed.response.headers.get("etag"), first.response.headers.get("etag"));
-      if (unchangedLegacyHash)
-        assert.equal(changed.data.hash, first.data.hash, "The new ETag must cover fields absent from legacy hashes");
       if (change.deleted)
         assert.deepEqual(changed.data.results, []);
     }
@@ -231,6 +259,20 @@ test("isolated LiveRes PHP endpoints", {
     assert.equal(unchanged.response.status, 304);
   });
 
+  await t.test("changed refresh intervals invalidate result representations", async () => {
+    for (const [method, parameters] of [
+      ["getclassresults", { class: "Fixture Open", unformattedTimes: "true" }]
+    ]) {
+      await setState();
+      const first = await request(method, parameters);
+      await setState({ updateFactor: 2 });
+      const changed = await request(method, parameters, { "If-None-Match": first.response.headers.get("etag") });
+      assert.equal(changed.response.status, 200);
+      assert.notEqual(changed.data.rt, first.data.rt);
+      assert.equal(Number(changed.response.headers.get("x-liveresults-poll-after")), changed.data.rt);
+    }
+  });
+
   await t.test("empty passing representations get validators without a cached batch", async () => {
     await setState({ deleted: true });
     for (const [method, parameters, radio] of [
@@ -238,7 +280,7 @@ test("isolated LiveRes PHP endpoints", {
       ["getradiopassings", { code: "-2" }, true],
       ["getradiopassings", { code: "1000" }, true]
     ]) {
-      const empty = await request(method, parameters, { "If-None-Match": '""' }, radio);
+      const empty = await request(method, parameters, {}, radio);
       assert.equal(empty.response.status, 200);
       assert.equal(empty.data.status, "OK");
       assert.deepEqual(empty.data.passings, []);
@@ -251,28 +293,22 @@ test("isolated LiveRes PHP endpoints", {
 
   await t.test("radio cursors survive conditional requests and empty deltas", async () => {
     const cursor = initialState.timestamp;
-    const params = { code: "1000", last_hash: cursor };
-    const legacy = await request("getradiopassings", params, {}, true);
-    assert.equal(legacy.data.status, "NOT MODIFIED");
-    assert.equal(legacy.response.headers.get("etag"), null);
-    const empty = await request("getradiopassings", params, { "If-None-Match": '""' }, true);
+    const params = { code: "1000", since: cursor, since_dbid: "1", since_control: "1000" };
+    const empty = await request("getradiopassings", params, {}, true);
     assert.equal(empty.data.status, "OK");
     assert.deepEqual(empty.data.passings, []);
-    assert.equal(empty.data.hash, cursor);
+    assert.equal(empty.data.since, cursor);
     const unchanged = await request("getradiopassings", params,
       { "If-None-Match": empty.response.headers.get("etag") }, true);
     assert.equal(unchanged.response.status, 304);
     const reads = (await fs.readFile(path.join(root, "reads.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
-    const calls = reads.filter(([name]) => name === "getRadioPassings").slice(-3);
-    assert.deepEqual(calls.map(([, args]) => args), Array(3).fill(["1000", cursor, 100]));
+    const calls = reads.filter(([name]) => name === "getRadioPassings").slice(-2);
+    assert.deepEqual(calls.map(([, args]) => args), Array(2).fill(["1000", cursor, 100, 1, 1000]));
   });
 
   await t.test("last-passing empty deltas retain their compound cursor", async () => {
-    const params = { since: initialState.timestamp, since_dbid: "1" };
-    const legacy = await request("getlastpassings", params);
-    assert.equal(legacy.data.status, "NOT MODIFIED");
-    assert.equal(legacy.response.headers.get("etag"), null);
-    const empty = await request("getlastpassings", params, { "If-None-Match": '""' });
+    const params = { since: initialState.timestamp, since_dbid: "1", since_control: "1000" };
+    const empty = await request("getlastpassings", params);
     assert.equal(empty.data.status, "OK");
     assert.deepEqual(empty.data.passings, []);
     assert.equal(empty.data.since, initialState.timestamp);
@@ -282,7 +318,7 @@ test("isolated LiveRes PHP endpoints", {
     assert.equal(unchanged.response.status, 304);
   });
 
-  await t.test("v2 cursors paginate ties and backlogs without skips or duplicates", async () => {
+  await t.test("compound cursors paginate ties and backlogs without skips or duplicates", async () => {
     const raw = "2026-01-01 10:20:00";
     const baseEvents = [
       { changedRaw: raw, dbid: 1, Control: 31 },
@@ -296,7 +332,7 @@ test("isolated LiveRes PHP endpoints", {
       ["getradiopassings", { code: "-1" }, true, 100]
     ]) {
       await setState({ passings: baseEvents, timeDiff: 3600 });
-      const options = { ...extra, cursor_v2: "1" };
+      const options = { ...extra };
       const first = await request(method, options, {}, radio);
       assert.equal(first.data.status, "OK");
       assert.deepEqual(first.data.passings.map(p => p.cursor_control), [32, 31]);
@@ -339,11 +375,11 @@ test("isolated LiveRes PHP endpoints", {
     }
   });
 
-  await t.test("v2 cursor validation, empty snapshots and radio forest compatibility", async () => {
+  await t.test("cursor validation, empty snapshots and radio forest snapshots", async () => {
     for (const [method, extra, radio] of [
       ["getlastpassings", {}, false], ["getradiopassings", { code: "-1" }, true]
     ]) {
-      const options = { ...extra, cursor_v2: "1" };
+      const options = { ...extra };
       await setState({ deleted: true });
       const empty = await request(method, options, {}, radio);
       assert.equal(empty.data.status, "OK");
@@ -363,10 +399,9 @@ test("isolated LiveRes PHP endpoints", {
       }
     }
     await setState();
-    const legacy = await request("getradiopassings", { code: "-2" }, {}, true);
-    const v2 = await request("getradiopassings", { code: "-2", cursor_v2: "1" }, {}, true);
-    assert.deepEqual(v2.data, legacy.data);
-    const badCode = await request("getradiopassings", { code: "1 OR 1=1", cursor_v2: "1" }, {}, true);
+    const forest = await request("getradiopassings", { code: "-2" }, {}, true);
+    assert.equal(forest.data.since, undefined);
+    const badCode = await request("getradiopassings", { code: "1 OR 1=1" }, {}, true);
     assert.equal(badCode.response.status, 400);
   });
 
@@ -376,7 +411,7 @@ test("isolated LiveRes PHP endpoints", {
       changedRaw: timestamp, dbid: index + 1, Control: 31, bib: index % 3 - 1
     }));
     await setState({ passings: events });
-    const options = { cursor_v2: "1", code: "-1", minbib: "0", maxbib: "0" };
+    const options = { code: "-1", minbib: "0", maxbib: "0" };
     const snapshot = await request("getradiopassings", options, {}, true);
     assert.equal(snapshot.data.passings.length, 100);
     assert.ok(snapshot.data.passings.every(p => p.bib === "0"));
@@ -399,30 +434,29 @@ test("isolated LiveRes PHP endpoints", {
     }
     assert.deepEqual(received, events.filter(p => p.bib === 0).map(p => p.dbid));
     for (const [bounds, expected] of [[{ minbib: "1" }, "1"], [{ maxbib: "-1" }, "-1"]]) {
-      const filtered = await request("getradiopassings", { cursor_v2: "1", code: "-1", ...bounds }, {}, true);
+      const filtered = await request("getradiopassings", { code: "-1", ...bounds }, {}, true);
       assert.equal(filtered.data.passings.length, 100);
       assert.ok(filtered.data.passings.every(p => p.bib === expected));
     }
-    for (const v2 of [{}, { cursor_v2: "1" }]) {
-      const forest = await request("getradiopassings", { code: "-2", minbib: "0", maxbib: "0", ...v2 }, {}, true);
+    {
+      const forest = await request("getradiopassings", { code: "-2", minbib: "0", maxbib: "0" }, {}, true);
       assert.equal(forest.data.passings.length, 110, "Forest remains an unbounded snapshot");
       assert.ok(forest.data.passings.every(p => p.bib === "0"));
       assert.equal(forest.data.since, undefined);
-      const empty = await request("getradiopassings", { code: "-2", minbib: "10", ...v2 }, {}, true);
+      const empty = await request("getradiopassings", { code: "-2", minbib: "10" }, {}, true);
       assert.deepEqual(empty.data.passings, []);
-      assert.notEqual(empty.data.hash, forest.data.hash);
+      assert.notEqual(empty.response.headers.get("etag"), forest.response.headers.get("etag"));
     }
     for (const code of ["-1", "-2"]) {
       for (const bad of [{ minbib: "1 OR 1=1" }, { maxbib: "1.5" },
         { minbib: "99999999999999999999999" }, { minbib: "2", maxbib: "1" }]) {
-        const invalid = await request("getradiopassings", { code, cursor_v2: "1", ...bad }, {}, true);
+        const invalid = await request("getradiopassings", { code, ...bad }, {}, true);
         assert.equal(invalid.response.status, 400);
         assert.equal(invalid.response.headers.get("etag"), null);
       }
     }
-    const legacy = await request("getradiopassings", { code: "-1" }, {}, true);
     const ignored = await request("getradiopassings", { code: "-1", minbib: "invalid" }, {}, true);
-    assert.deepEqual(ignored.data, legacy.data);
+    assert.equal(ignored.response.status, 400);
   });
 
   await t.test("production query construction uses complete tuples and correct offsets", () => {
@@ -434,12 +468,12 @@ test("isolated LiveRes PHP endpoints", {
       require 'classEmma.class.php';
       $e = (new ReflectionClass('Emma'))->newInstanceWithoutConstructor();
       $e->m_CompId = 1; $e->m_TimeDiff = 3600;
-      $e->getLastPassings(20, '2026-01-01 11:20:00', 7, 32, true);
-      $e->getLastPassings(3, null, 0, 0, true);
-      $e->getRadioPassings(-1, '2026-01-01 10:20:00', 100, 7, 32, true);
-      $e->getRadioPassings(-1, '', 100, 0, 0, true);
-      $e->getRadioPassings(-1, '2026-01-01 10:20:00', 100, 7, 32, true, -1, 25);
-      $e->getRadioPassings(-2, '', 100, 0, 0, false, 0, 25);
+      $e->getLastPassings(20, '2026-01-01 11:20:00', 7, 32);
+      $e->getLastPassings(3, null, 0, 0);
+      $e->getRadioPassings(-1, '2026-01-01 10:20:00', 100, 7, 32);
+      $e->getRadioPassings(-1, '', 100, 0, 0);
+      $e->getRadioPassings(-1, '2026-01-01 10:20:00', 100, 7, 32, -1, 25);
+      $e->getRadioPassings(-2, '', 100, 0, 0, 0, 25);
       $e->getRadioPassings(-1, '', 100);
       $e->getRadioPassings(-2, '', 100);
       echo json_encode($GLOBALS['queries']);

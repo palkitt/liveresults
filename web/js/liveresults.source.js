@@ -43,7 +43,7 @@
     }
 
     async request({ url, resource, signal, normalize, pollAfterMs = 60000, outgoingEtag = tag => tag,
-      dependency = null, fullBodyEtag = null, cacheGroup = null, variant = null }) {
+      dependency = null, cacheGroup = null, variant = null }) {
       const address = new URL(url);
       address.hash = "";
       address.searchParams.sort();
@@ -65,7 +65,7 @@
         for (let attempt = 0; attempt < 2; attempt++) {
           controller.signal.throwIfAborted();
           const tag = attempt === 0 ? cached?.etag : null;
-          const headerTag = tag ? outgoingEtag(tag) : fullBodyEtag;
+          const headerTag = tag ? outgoingEtag(tag) : null;
           const response = await this.fetch(address.href, {
             method: "GET", cache: "no-store", credentials: "omit", signal: controller.signal,
             headers: headerTag ? { "If-None-Match": headerTag } : {}
@@ -82,6 +82,7 @@
             });
 
           let raw;
+          // A 304 validates the cached body; its response headers can still update the polling interval.
           if (response.status === 304)
             raw = cached.raw;
           else {
@@ -259,60 +260,6 @@
       });
     }
 
-    function getClassChanges({ signal, intervalMs } = {}) {
-      if (provider !== "liveres")
-        throw new RetrievalError("Class change checks are only supported by LiveRes",
-          { ...resource, operation: "getClassChanges" });
-      if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 0))
-        throw new RetrievalError("Invalid configured polling interval", { ...resource, operation: "getClassChanges" });
-      const address = new URL(url);
-      address.searchParams.set("method", "getclasseslastchanged");
-      return transport.request({
-        url: address.href, resource: { ...resource, operation: "getClassChanges" }, signal,
-        pollAfterMs: intervalMs ?? pollAfterMs,
-        normalize(payload) {
-          if (payload.status !== "OK" || !Array.isArray(payload.lastchanged))
-            throw new Error("Expected class change metadata");
-          return payload;
-        }
-      });
-    }
-
-    // LiveRes class results are revalidated through the lightweight class-change list while the
-    // selected class has a positive change timestamp. Any other observed timestamp, including a
-    // lower or missing one, fetches the class results again.
-    const classChanges = new Map();
-    function liveResClassResults(options) {
-      const key = JSON.stringify([String(options.id), !!options.includeTotal, !!options.noSplits]);
-      const fetchResults = observed => resultsRequest("getClassResults", options).then(result => {
-        options.signal?.throwIfAborted();
-        const lastChanged = observed ?? Number(result.data.lastchanged);
-        classChanges.set(key, {
-          data: structuredClone(result.data), etag: result.meta.etag,
-          lastChanged: Number.isFinite(lastChanged) ? lastChanged : 0,
-          validatedAt: result.meta.receivedAt
-        });
-        return result;
-      });
-      const state = classChanges.get(key);
-      if (!(state?.lastChanged > 0) || Date.now() - state.validatedAt >= pollAfterMs)
-        return fetchResults();
-      return getClassChanges({ signal: options.signal, intervalMs: options.intervalMs }).then(changes => {
-        options.signal?.throwIfAborted();
-        const entry = changes.data.lastchanged.find(item => item && String(item.class) === String(options.id));
-        const observed = entry ? Number(entry.lastchanged) : 0;
-        if (observed !== state.lastChanged)
-          return fetchResults(observed);
-        if (changes.data.active !== undefined)
-          state.data.active = changes.data.active;
-        return {
-          changed: false,
-          data: structuredClone(state.data),
-          meta: { ...changes.meta, etag: state.etag, validatedBy: "getClassChanges" }
-        };
-      });
-    }
-
     function checkInterval(intervalMs, operation) {
       if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 0))
         throw new RetrievalError("Invalid configured polling interval", { ...resource, operation });
@@ -462,7 +409,6 @@
     }
 
     function addCursor(address, cursor, operation) {
-      address.searchParams.set("cursor_v2", "1");
       if (cursor === null)
         return;
       if (!cursor || typeof cursor.timestamp !== "string" || !cursor.timestamp ||
@@ -536,7 +482,6 @@
       return transport.request({
         url: address.href, resource: requestResource, signal,
         pollAfterMs: checkInterval(intervalMs, operation),
-        fullBodyEtag: delta ? '""' : null,
         cacheGroup,
         normalize(payload) {
           if ((provider === "liveres" && payload.status !== "OK") || !Array.isArray(payload.passings))
@@ -566,8 +511,6 @@
         });
       },
       getClassResults({ classId, ...options } = {}) {
-        if (provider === "liveres")
-          return liveResClassResults({ ...options, id: classId });
         return resultsRequest("getClassResults", { ...options, id: classId });
       },
       getClubResults({ clubId, ...options } = {}) {
@@ -604,8 +547,7 @@
       },
       getRadioPassings(options = {}) {
         return passingRequest("getRadioPassings", options);
-      },
-      getClassChanges
+      }
     };
   }
 

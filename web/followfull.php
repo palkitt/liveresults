@@ -215,7 +215,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
   <?php if ($isTime4oComp) { ?>
     <script language="javascript" type="text/javascript" src="js/liveresults.time4o.js?v=20261201-5"></script>
   <?php } ?>
-  <script src="js/liveresults.source.js?v=20261201-5"></script>
+  <script src="js/liveresults.source.js?v=20261201-6"></script>
   <script language="javascript" type="text/javascript" src="js/FileSaver.js"></script>
   <script type="module" src="https://hstrekk.ru-stad.name/hstrekk.js"></script>
   <?php if (SiteConfig::$fathom_site_id) { ?>
@@ -385,6 +385,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
       <?php if (!$isSingleClass && !$isSingleClub) { ?>
         $("#divClasses").html("<?= $_LOADINGCLASSES ?>...");
       <?php } ?>
+      // The DOM is ready and configuration is complete; dependent Time4o reads await classes.
       res.updateClassList(true);
       <?php if ($isSingleClass) { ?>
         res.chooseClass(<?= json_encode($singleClass, JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE) ?>);

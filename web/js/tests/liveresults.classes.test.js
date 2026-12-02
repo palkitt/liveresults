@@ -421,15 +421,12 @@ test("navigation aborts late results; cached revisits still render and pause per
   assert.equal(timers.size, 0);
 });
 
-test("LiveRes class-change checks stay inside the source, update indicators and retry result failures", async () => {
+test("LiveRes class polling updates indicators and retries direct result failures", async () => {
   const body = { status: "OK", className: "A", results: [{ name: "one", status: 0 }], splitcontrols: [], lastchanged: 1, active: 1 };
-  const changes = (lastchanged, active) => ({ status: "OK", active, lastchanged: [{ class: "A", lastchanged }] });
   const { viewer, calls, timers, elements } = setup([
-    Response.json(body, { headers: { "X-LiveResults-Poll-After": "10" } }),
-    Response.json(changes(1, 0), { headers: { "X-LiveResults-Poll-After": "20" } }),
-    Response.json(changes(2, 0)),
+    Response.json(body, { headers: { ETag: '"one"', "X-LiveResults-Poll-After": "10" } }),
+    Response.json({ ...body, active: 0 }, { headers: { ETag: '"two"', "X-LiveResults-Poll-After": "20" } }),
     new Response("", { status: 503, headers: { "Retry-After": "90" } }),
-    Response.json(changes(2, 0)),
     Response.json({ ...body, lastchanged: 2 }, { headers: { "X-LiveResults-Poll-After": "0" } })
   ]);
   const rendered = [];
@@ -438,18 +435,19 @@ test("LiveRes class-change checks stay inside the source, update indicators and 
   await viewer.chooseClass("A");
   await viewer.loadResultView();
   assert.equal(calls.length, 2);
-  assert.deepEqual(rendered, [1]);
+  assert.deepEqual(rendered, [1, 1]);
   assert.equal(viewer.updateInterval, 20000);
   assert.match(elements.get("#liveIndicator").value, /notLiveClient/);
   await viewer.loadResultView();
   assert.equal(viewer.resultError.httpStatus, 503);
   assert.equal([...timers.values()][0].delay, 90000);
   await viewer.loadResultView();
-  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get("method")), [
-    "getclassresults", "getclasseslastchanged", "getclasseslastchanged", "getclassresults",
-    "getclasseslastchanged", "getclassresults"
-  ]);
-  assert.deepEqual(rendered, [1, 1]);
+  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get("method")),
+    Array(4).fill("getclassresults"));
+  assert.equal(calls[1].headers["If-None-Match"], '"one"');
+  assert.equal(calls[2].headers["If-None-Match"], '"two"');
+  assert.equal(calls[3].headers["If-None-Match"], '"two"');
+  assert.deepEqual(rendered, [1, 1, 1]);
   assert.equal(viewer.resultFailures, 0);
   assert.equal(timers.size, 0);
 });

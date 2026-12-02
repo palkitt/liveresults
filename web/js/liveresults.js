@@ -2079,6 +2079,7 @@ var LiveResults;
       clearTimeout(this.resUpdateTimeout);
       this.resUpdateTimeout = null;
       let retryAfter = 0;
+      // Aborting alone is not enough: a response may already be in flight when the selection changes.
       const current = () => generation === this.resultGeneration && !controller.signal.aborted;
       try {
         if (!initial && this.inactiveTimer > this.inactiveTimeout) {

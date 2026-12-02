@@ -2,9 +2,8 @@
 
 ## Status
 
-Steps 1-7 are accepted and committed. Step 8 verification and deployment
-guidance are awaiting review. Hosted-provider, real-database and load checks
-remain deployment gates.
+Steps 1-8 are committed. The subsequent compatibility cleanup is awaiting
+review. Hosted-provider, real-database and load checks remain deployment gates.
 See the [measured baseline](json-retrieval-baseline.md) for pre-migration behavior.
 
 Existing conversion behavior is protected by focused tests. The new
@@ -50,15 +49,14 @@ An associated LiveRes course-split API is an explicit hybrid capability.
 Expose capabilities using these operation names. Keep the provider differences
 from the baseline: no Emma speaker runners and no Time4o last-passings stream.
 Start registration uses `getRunners`; do not invent a second runners endpoint.
-LiveRes class-change checks remain an internal optimization, not viewer-owned
-polling or a validator for class-result data.
+All providers poll their selected class-result resource directly.
 
 Adapters validate required raw arrays before normalization. A missing `data`
 array is not the same as a valid empty array. Preserve the existing
 LiveRes-oriented row model and source-specific timing conversions. Normalize
 Emma class-name strings into class objects and `splitControls` into
-`splitcontrols` before rendering. Legacy body `hash`, `rt`, and `lastchanged`
-may remain available to old renderers but do not own transport cache/scheduling.
+`splitcontrols` before rendering. Body `rt` does not own the transport cache.
+The legacy `hash` contract is retained for `getrunners`.
 
 ## 2. Successful response shape
 
@@ -96,26 +94,14 @@ Every snapshot operation resolves to:
 - `receivedAt` is the local completion timestamp after reading/validating the
   response. Separate freshness from whether results changed.
 - `pollAfterMs` is a nonnegative integer. Zero means no automatic next poll.
-- LiveRes `getClassResults` performs the class-change check internally once
-  the selected class/options have a stored positive `lastchanged`. If the
-  selected entry still has exactly that timestamp, it resolves with
-  `changed: false`, a fresh copy of the stored class data with the change
-  list's `active` flag applied, and the change-list `httpStatus`,
-  `pollAfterMs`, `serverDate` and `receivedAt`. Its `meta.etag` remains
-  the class-result validator (never the change-list validator), and
-  `meta.validatedBy` is `"getClassChanges"`. Any other timestamp (higher,
-  lower, or missing, treated as `0`) and any stored `0` fetch the class
-  results with their own validator. The observed timestamp is stored only
-  after that fetch succeeds, so failed fetches are retried. The adapter also
-  conditionally revalidates the full class representation at the configured
-  classes interval (60 seconds in the main viewer), so metadata-only changes
-  and deletions that do not alter the maximum timestamp cannot remain stale
-  indefinitely. This adds one full class read per interval while polling.
+- Each provider revalidates the selected class representation directly at the
+  result polling interval. The class ETag covers its complete representation,
+  so metadata-only changes and interval changes are detected on the next poll.
 
 Polling metadata precedence:
 
 1. `X-LiveResults-Poll-After` response header, in whole seconds.
-2. Legacy body `rt`, in whole seconds, if present.
+2. Body `rt`, in whole seconds, if present.
 3. Configured operation interval from the baseline.
 
 Convert seconds to milliseconds once. Preserve zero as no automatic poll;
@@ -153,19 +139,15 @@ freshness or a second implicit HTTP cache. Use public requests without cookies
 Key a resource by provider, resolved base URL, competition ID, operation,
 canonical identifiers/options, language/formatting, and cursor when applicable.
 Normalize omitted defaults and query ordering so semantically identical
-requests have the same key. Keep class-change and class-result resources
-separate. Do not include an `AbortSignal` in identity.
+requests have the same key. Do not include an `AbortSignal` in identity.
 
 Each cache entry keeps the raw payload, raw ETag, and normalization dependency
 identity. Rendering receives independent data; table highlighting, sorting, or
 animation cannot mutate cached snapshots or another viewer's data.
 
 On `304`, never call JSON parsing. If the matching snapshot was evicted or is
-unavailable, perform exactly one full-body recovery GET without the cached
-validator. Normally this is unconditional; LiveRes passing reads use the
-guaranteed-nonmatching tag described below to retain modern empty-batch
-semantics. A second `304` is a protocol error. Do not send wildcard validators
-from the transport.
+unavailable, perform exactly one unconditional full-body recovery GET. A second
+`304` is a protocol error. Do not send wildcard validators from the transport.
 
 Only the selected view generation can apply data or schedule another poll.
 Changing/stopping a view clears its timer and aborts its request. Check the
@@ -207,13 +189,13 @@ Apply this to mapped read endpoints without changing writes/downloads.
 
 ### Representation and headers
 
-- Assemble the full successful legacy-compatible JSON body first. Compute its
-  ETag from all encoded body bytes, including legacy fields, pretty formatting,
+- Assemble the full successful JSON body first. Compute its
+  ETag from all encoded body bytes, including pretty formatting,
   metadata, courses, split controls, live status, and interval.
 - Use a weak validator `W/"<sha256>"`: PHP hashes JSON before hosting-layer
   compression, so it must not advertise byte-identical compressed variants.
   The new ETag is a header, not a self-referential body field.
-- Do not insert per-request body timestamps. Preserve existing legacy hashes.
+- Do not insert per-request body timestamps. Preserve the legacy `getrunners` hash.
 - Return `ETag`, `Date`, cache/expiry headers, and
   `X-LiveResults-Poll-After` on both successful `200` and `304`.
 - Keep existing interval-based cache lifetimes initially; do not emit negative
@@ -221,37 +203,24 @@ Apply this to mapped read endpoints without changing writes/downloads.
 - `304` has no body. A JSON `"NOT MODIFIED"` body is not an HTTP `304`.
 - Errors have no ETag, use `Cache-Control: no-store`, and remain explicit errors.
 
-### Header and legacy precedence
+### Header and runner compatibility
 
 For successful GET representations:
 
 | Request | Expected response |
 | --- | --- |
-| No validator | `200`, full JSON and ETag, except legacy empty passing responses described below |
+| No validator | `200`, full JSON and ETag |
 | Matching strong or weak tag | `304`, empty body; GET uses weak comparison |
 | List containing a matching tag | `304`; parse quoted opaque tags, including commas inside quotes |
 | `If-None-Match: *` for an existing representation | `304`, even when arrays are empty |
 | Nonmatching or malformed tag | `200`, full JSON |
-| Matching `last_hash` only | Existing `200` / `"NOT MODIFIED"` JSON; do not attach a full-snapshot ETag to this abbreviated response |
-| Both mechanisms | `If-None-Match` takes precedence; do not short-circuit using `last_hash` |
+| Matching `last_hash` only, `getrunners` | Existing `200` / `"NOT MODIFIED"` JSON without a snapshot ETag |
+| Both mechanisms, `getrunners` | `If-None-Match` takes precedence over `last_hash` |
 
-The presence of an empty/malformed `If-None-Match` still selects HTTP semantics;
-it does not reactivate the query-hash shortcut. New clients do not send
-`last_hash` as a cache validator. Existing radio timestamp cursors retain their
-legacy meaning until Step 6 introduces the explicit cursor mapping. The
-precedence rule applies to content-validation hashes only: never discard a
-radio timestamp cursor, which selects the requested batch. Modern clients opt
-into the separate v2 cursor described in section 9.
-
-Legacy empty last-passing deltas and ordinary radio reads retain their
-abbreviated `200` / `"NOT MODIFIED"` JSON without an ETag when no conditional
-header is present. To receive a complete empty batch and its validator,
-new LiveRes passing adapters must send `If-None-Match: ""` on the first request
-for a resource/cursor and on full-body recovery. This valid empty entity-tag
-cannot match a SHA-256 server validator, so it guarantees `200` with full JSON.
-Later requests for that same resource use the actual ETag. This is a
-LiveRes-only compatibility rule, not a transformation of Time4o/Emma tags.
-Empty conditional batches preserve the supplied cursor.
+Other migrated result operations ignore `last_hash` and do not emit its
+legacy content hash. Passing streams use the compound cursor described in
+section 9, independently of ETags; empty batches return full JSON on an
+unconditional request and preserve the supplied cursor.
 
 ### CORS
 
@@ -265,10 +234,10 @@ Do not change authentication, write behavior, or enable credentialed requests.
 | Area | Cases | Executable gate |
 | --- | --- | --- |
 | Conversion preservation | Fixture class/entry pipeline, incomplete finish, metadata-dependent start/name, relay leg identities | Existing converter tests extended in Step 2 |
-| HTTP semantics | Full `200`, exact/strong/weak/list/wildcard `304`, quoted commas, mismatch, malformed header, precedence, legacy shortcut, pretty variant | Opt-in HTTP suite added in Step 2; run against Step 3 isolated API |
+| HTTP semantics | Full `200`, exact/strong/weak/list/wildcard `304`, quoted commas, mismatch, malformed header, runner compatibility, pretty variant | HTTP suite run against isolated PHP |
 | Header/error handling | Polling metadata, bodyless preflight, CORS exposure, uncached explicit bad-input response | Same HTTP suite |
 | Full invalidation | Change only course name, split definition, info, counts, active status, interval, runner name, deletion, or result; retain validators when formatted bytes stay identical | Step 3 deterministic PHP/data fixtures; not production mutations |
-| Passing compatibility | Empty initial/recovery batches with `If-None-Match: ""`, subsequent `304`, legacy abbreviated responses, unchanged radio/compound cursors | Step 3 PHP endpoint harness |
+| Passing delivery | Empty initial/recovery batches, subsequent `304`, and unchanged compound cursors | PHP endpoint harness |
 | Transport | No JSON parse on `304`, one cache-miss recovery, missing ETag, raw weak tags, Time4o exception, valid empty arrays, invalid JSON/API responses | Step 4 fake-fetch unit tests against actual transport |
 | Ownership | Caller mutation isolation, resource variants, multiple viewers | Step 4 transport/adapter tests |
 | Metadata dependencies | Time4o metadata invalidation on unchanged entries | Existing conversion tests; Step 5 result-adapter integration |
@@ -324,7 +293,7 @@ Remove-Item Env:\LIVERES_TEST_API_URL, Env:\LIVERES_TEST_COMPETITION
 Set both variables explicitly. If a URL is supplied without a valid numeric
 competition ID, the suite fails rather than falling back to an arbitrary event.
 
-### Step 3 evidence and remaining limits
+### Step 3 evidence and remaining limits (historical)
 
 - The isolated harness covers every migrated read, full-representation
   invalidation, zero polling intervals, conditional/legacy empty batches,
@@ -354,7 +323,7 @@ with [the general API](../web/api/api.php) and
 [the radio API](../web/api/radioapi.php). Step 3 itself left existing JavaScript
 unchanged; Step 4 migrates classes only.
 
-## 7. Implemented classes slice (Step 4 review)
+## 7. Implemented classes slice (Step 4 review, historical)
 
 [The shared source script](../web/js/liveresults.source.js) exports
 `JsonTransport`, `RetrievalError`, and `createSource` on the existing
@@ -438,7 +407,7 @@ are versioned `20261201` to avoid stale cached clients missing the dependency.
 Roll back these client assets/page references together if necessary; keep the
 backward-compatible PHP support.
 
-## 8. Class and club results (Step 5 review)
+## 8. Class and club results (Step 5 review, historical)
 
 The shared source provides class and club result operations for all three
 providers. The viewer owns a single selected-result request and timer,
@@ -461,25 +430,22 @@ provider behavior remain deployment checks.
 Deploy the updated viewer, source, language templates and page references
 together; the affected viewer pages use version `20261201-3`.
 
-## 9. Live streams (Step 6 review)
+## 9. Live streams
 
 The shared source provides runners, last passings and radio passings. Start
 registration uses runners; the message page fetches Time4o classes before
 entries. Time4o left-in-forest is a runners-derived snapshot; other Time4o
 radio controls and last passings, and Emma runners and radio reads, are
 explicitly unsupported. Optional radio bib bounds are inclusive signed
-integers; invalid or reversed bounds are errors. Legacy ordinary radio reads
-without v2 retain their previous unfiltered behavior.
+integers; invalid or reversed bounds are errors.
 
-LiveRes incremental clients send `cursor_v2=1` and, after the initial snapshot,
-`since`, `since_dbid` and `since_control`. The timestamp is adjusted event time
+LiveRes incremental clients send, after the initial snapshot, `since`,
+`since_dbid` and `since_control`. The timestamp is adjusted event time
 for last passings and raw database time for radio. Initial snapshots are
 newest-first; subsequent bounded batches are oldest-first. The server returns
 the largest tuple in the batch, preserves the supplied tuple for empty batches,
-and includes each event's cursor tuple. V2 empty batches return full JSON even
-without a conditional header; the client still sends the nonmatching sentinel
-for compatibility. Radio `code=-2` remains a snapshot without v2 cursors.
-Legacy clients retain their prior cursor behavior.
+and includes each event's cursor tuple. Empty batches return full JSON without
+a conditional header. Radio `code=-2` remains a snapshot without cursors.
 
 An accepted delta is queued once before its cursor advances. Unchanged deltas
 do not replay; radio displays reverse delta batches and retains its latest 40
@@ -501,12 +467,10 @@ last-passing and open-start responses, not a live database or hosted provider.
 Hosting-specific CORS, upstream behavior, real SQL and load remain staging
 checks.
 
-Deploy both PHP endpoints and the updated competition data layer before or
-atomically with the source, viewer, radio and message scripts and their page
-references (version `20261201-4`). Roll clients back together if needed; the
-legacy endpoint paths remain available.
+Deploy both PHP endpoints and the updated competition data layer with their
+matching client assets. Only `getrunners` retains its legacy hash behavior.
 
-## 10. Special results and dependent pages (Step 7 review)
+## 10. Special results and dependent pages (Step 7 review, historical)
 
 Relay, grouped start-list and all-class views, course results, course splits,
 and split-control reads use the shared source. LiveRes supplies these
@@ -536,7 +500,7 @@ CSV download and message-related writes, outside this JSON-read migration.
 Deploy the updated source, viewer, radio and Time4o scripts with their page
 references, version `20261201-5`; roll client assets back together if needed.
 
-## 11. Final verification, performance and rollout (Step 8 review)
+## 11. Verification and measurements (Step 8 review, historical)
 
 The focused suite passed 101 tests with no skips, including actual PHP
 endpoints running against an isolated synthetic data layer. Focused ESLint and
@@ -553,8 +517,9 @@ HTTPS/proxy behavior or live provider compatibility.
 
 ### Comparable isolated measurements
 
-The following compares the pre-migration PHP endpoint at commit `62f7486`
-with the current endpoint, both running on loopback with the same one-runner
+The following compared the pre-migration PHP endpoint at commit `62f7486`
+with the then-current endpoint before direct class polling was adopted, both
+running on loopback with the same one-runner
 fixture and PHP CLI. Each unchanged case used 40 sequential requests after
 three warmups. Bytes are response-body bytes only, without headers,
 compression or CORS preflights; elapsed times include local HTTP and fixture
@@ -573,48 +538,59 @@ for the current source. This excludes polling wait and browser rendering. The
 small, single-process samples are not a production latency or CPU benchmark;
 they show neither a reliable speedup nor real MySQL query costs.
 
-The selected LiveRes class retains the lightweight change-list strategy.
-Unlike the baseline, the source also revalidates the full class representation
-after its configured class-list interval (initially 60 seconds) so metadata
-changes not reflected in result timestamps are eventually detected. At a
-five-second result interval this can replace approximately one of twelve
-unchanged change-list checks per minute with a full class-result request.
-The fixture's full request used seven data-layer method calls versus four for a
-change check; constructing and hashing the full response also costs CPU even
-when the body is not sent. Actual database work scales with the competition and
-number of viewers. The approximate baseline request rates in the
-[inventory](json-retrieval-baseline.md#5-polling-and-request-count-baseline)
-remain useful, but the forced full revalidation is an additional server-cost
-trade-off, not evidence that the old and new workloads are equivalent.
+The application now directly revalidates the full LiveRes class representation
+on every result poll instead of using the class-change list. The fixture's full
+request used seven data-layer method calls versus four for a change check in
+the historical measurement; constructing and hashing the full response also
+costs CPU even when the body is not sent. Actual database work scales with the
+competition and number of viewers. At a five-second interval an unchanged
+selected class makes approximately twelve full class requests per minute,
+rather than mostly lightweight checks. This is a deliberate simplicity and
+freshness trade-off, not evidence that the workloads are equivalent.
 
 Before rollout, compare query counts, CPU, throughput and end-to-end update
 latency using a representative isolated MySQL dataset, realistic concurrency,
-and matching polling intervals. Explicitly decide whether the added periodic
-full-read cost is acceptable; do not infer acceptance from the fixture
-measurements. Validate the v2 cursor assumptions and backfill limits described
-in section 9. If the cost is unacceptable, investigate an optimization without
-silently weakening metadata freshness or switching all polls to direct full
-reads.
+and matching polling intervals. Do not infer production capacity from the
+fixture measurements. Validate the cursor assumptions and backfill limits
+described in section 9.
 
-### Staged deployment and rollback checklist
+### Current staged deployment and rollback checklist
 
-1. Back up the deployed release and deploy `api.php`, `radioapi.php`,
-   `jsonresponse.php`, and the updated competition data layer together.
-   Keep legacy hash/cursor support enabled. Do not deploy the new clients
-   against old PHP endpoints.
-2. On staging, exercise both legacy and modern GETs, including `200`, bodyless
+1. Back up the deployed release. Deploy `api.php`, `radioapi.php`,
+   `jsonresponse.php`, the competition data layer and matching clients as one
+   coordinated release. Other than `getrunners`, legacy hash and passing cursor
+   behavior is no longer supported.
+2. On staging, exercise the legacy `getrunners` client and modern GETs, including `200`, bodyless
    `304`, preflight and exposed headers through the actual HTTPS host, proxy
-   and compression layers. Verify old clients and v2 cursor pagination against
+   and compression layers. Verify compound cursor pagination against
    an isolated representative database.
 3. Deploy the source, viewer, radio, Time4o and message scripts, language
    templates, and affected page references together. Use the versioned
-   references from the committed pages (`20261201-5` for changed Step 7
-   assets). Verify caches and CDNs serve a consistent release.
+   references from the pages (`20261201-6` for the source script). Verify
+   caches and CDNs serve a consistent release.
 4. Smoke-test main and single-class views, class/club navigation, scrolling
    multi-viewers, radio, start registration, standalone start lists, and the
    message page. Test supported LiveRes, Time4o and Emma operations, upstream
    CORS/ETag behavior, cancellation, errors and update timing in staging.
-5. If clients fail, roll back the JavaScript, page references and language
-   assets as a matching set while retaining the backward-compatible PHP
-   release. Verify legacy callers again. Removing old hashes or API fields is
-   a separate change, not part of this rollout.
+5. If clients fail, roll back the PHP endpoints and JavaScript, page references
+   and language assets together to the backed-up matching release. Verify the
+   external `getrunners` caller after deployment and rollback.
+
+### Compatibility cleanup
+
+Every class-result poll is conditional once an ETag has been obtained: an
+unchanged representation returns an empty `304`, not a repeated results body.
+The response ETag covers `rt`; a changed interval therefore produces a new
+`200` representation. The polling interval header is also consumed on `304`.
+The obsolete LiveRes all-class change endpoint and the unused class timestamp
+query have been removed.
+
+The page starts its reads inside document-ready after configuring the viewer;
+Time4o reads requiring class metadata await it. Generation checks and aborts
+prevent obsolete responses from rendering. Other timer uses, such as animation
+and scrolling, are unrelated to waiting for page readiness.
+
+The result and radio endpoints now use HTTP validators and compound passing
+cursors only. The externally used `getrunners` operation retains its legacy
+`last_hash` request and abbreviated response. Message APIs are separate,
+actively used operations and have not been removed.

@@ -74,11 +74,11 @@ test("passing adapters keep cursors independent from ETags and revalidate empty 
   assert.deepEqual(second.cursor, first.cursor);
   const third = await adapter.getLastPassings({ cursor: first.cursor });
   assert.equal(third.changed, false);
-  assert.equal(calls[0].headers["If-None-Match"], '""');
-  assert.equal(calls[1].headers["If-None-Match"], '""');
+  assert.equal(calls[0].headers["If-None-Match"], undefined);
+  assert.equal(calls[1].headers["If-None-Match"], undefined);
   assert.equal(calls[2].headers["If-None-Match"], 'W/"empty"');
   assert.equal(new URL(calls[1].url).searchParams.get("since_control"), "31");
-  assert.equal(new URL(calls[1].url).searchParams.get("cursor_v2"), "1");
+  assert.equal(new URL(calls[1].url).searchParams.get("since_dbid"), "1");
 });
 
 test("radio and runners use provider operations and preserve filters and snapshots", async () => {
@@ -90,7 +90,7 @@ test("radio and runners use provider operations and preserve filters and snapsho
   assert.equal((await adapter.getRunners()).data.runners.length, 1);
   const radio = await adapter.getRadioPassings({ code: 31, minBib: 4, maxBib: 7 });
   assert.equal(radio.delivery, "snapshot");
-  assert.equal(calls[1].headers["If-None-Match"], '""');
+  assert.equal(calls[1].headers["If-None-Match"], undefined);
   const address = new URL(calls[1].url);
   assert.equal(address.pathname, "/radioapi.php");
   assert.equal(address.searchParams.get("code"), "31");
@@ -213,11 +213,11 @@ test("unsupported special operations fail explicitly and Time4o hybrid splits us
   assert.throws(() => hybrid.getCourseResults({ courseId: "bad" }), error => error.kind === "unsupported");
 });
 
-test("passing full-body recovery keeps the nonmatching conditional sentinel", async () => {
+test("passing full-body recovery retries without a validator", async () => {
   const body = { status: "OK", passings: [], since: "", since_dbid: 0, since_control: 0 };
   const { transport, calls } = transportWith([unchanged(), json(body)]);
   assert.equal((await source("liveres", transport).getLastPassings()).changed, true);
-  assert.deepEqual(calls.map(call => call.headers["If-None-Match"]), ['""', '""']);
+  assert.deepEqual(calls.map(call => call.headers["If-None-Match"]), [undefined, undefined]);
 });
 
 test("passing cursor caches retain only the latest resource for each stream", async () => {
@@ -338,89 +338,38 @@ test("empty class results need no split controls and invalid identifiers are rej
   assert.throws(() => adapter.getClassResults({ classId: "Open", intervalMs: -1 }), RetrievalError);
 });
 
-test("LiveRes class results revalidate internally through independent class-change validators", async () => {
+test("LiveRes class results poll their own ETag and detect metadata changes immediately", async () => {
   const body = { ...responses.liveresClassResults.body, lastchanged: 5, active: 1 };
-  const changes = (lastchanged, active = 1) => ({ status: "OK", active,
-    lastchanged: lastchanged === null ? [] : [{ class: "Fixture Open", lastchanged }] });
   const { transport, calls } = transportWith([
     json(body, { ETag: 'W/"results"' }),
-    json(changes(5, 0), { ETag: 'W/"changes"', "X-LiveResults-Poll-After": "7" }),
-    unchanged({ ETag: 'W/"changes"' }),
-    json(changes(4), { ETag: 'W/"lower"' }), unchanged(),
-    json(changes(null), { ETag: 'W/"missing"' }), json({ ...body, results: [], lastchanged: 0 }),
-    json({ ...body, results: [], lastchanged: 0 })
+    unchanged({ ETag: 'W/"results"', "X-LiveResults-Poll-After": "9" }),
+    new Response("", { status: 503 }),
+    json({ ...body, active: 0, splitcontrols: [{ code: 31, name: "New control" }] },
+      { ETag: 'W/"updated"' }),
+    json({ ...body, results: [], lastchanged: 0 }, { ETag: 'W/"empty"' })
   ]);
   const adapter = source("liveres", transport);
   const read = () => adapter.getClassResults({ classId: "Fixture Open" });
   const first = await read();
   first.data.results.length = 0;
-
   const unchangedResult = await read();
   assert.equal(unchangedResult.changed, false);
-  assert.equal(unchangedResult.data.active, 0);
   assert.equal(unchangedResult.data.results.length, body.results.length);
-  assert.equal(unchangedResult.meta.pollAfterMs, 7000);
+  assert.equal(unchangedResult.meta.pollAfterMs, 9000);
   assert.equal(unchangedResult.meta.etag, 'W/"results"');
-  assert.equal(unchangedResult.meta.validatedBy, "getClassChanges");
-  unchangedResult.data.results.length = 0;
-  const repeated = await read();
-  assert.equal(repeated.changed, false);
-  assert.equal(repeated.data.results.length, body.results.length);
-  assert.equal(calls[2].headers["If-None-Match"], 'W/"changes"');
-
-  // A lower timestamp still refetches, using the class-result validator.
-  assert.equal((await read()).changed, false);
-  assert.equal(calls[4].headers["If-None-Match"], 'W/"results"');
-  assert.equal(new URL(calls[4].url).searchParams.get("method"), "getclassresults");
-  // A class missing from the change list after a positive timestamp refetches to clear deleted results.
+  await assert.rejects(read(), error => error.httpStatus === 503);
+  const updated = await read();
+  assert.equal(updated.changed, true);
+  assert.equal(updated.data.active, 0);
+  assert.equal(updated.data.splitcontrols[0].name, "New control");
+  assert.equal(updated.data.lastchanged, first.data.lastchanged);
   const cleared = await read();
   assert.equal(cleared.changed, true);
   assert.deepEqual(cleared.data.results, []);
-  // An empty class always fetches results, as legacy clients did.
-  await read();
-  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get("method")), [
-    "getclassresults", "getclasseslastchanged", "getclasseslastchanged", "getclasseslastchanged",
-    "getclassresults", "getclasseslastchanged", "getclassresults", "getclassresults"
-  ]);
-  assert.throws(() => source("emma", transport).getClassChanges(), RetrievalError);
-});
-
-test("LiveRes failed refetches retry results until a newer class change is stored", async () => {
-  const body = { ...responses.liveresClassResults.body, lastchanged: 5 };
-  const changes = { status: "OK", active: 1, lastchanged: [{ class: "Fixture Open", lastchanged: 6 }] };
-  const { transport, calls } = transportWith([
-    json(body), json(changes), new Response("", { status: 503 }),
-    json(changes), json({ ...body, lastchanged: 6 }), json(changes)
-  ]);
-  const adapter = source("liveres", transport);
-  const read = () => adapter.getClassResults({ classId: "Fixture Open" });
-  await read();
-  await assert.rejects(read(), error => error.httpStatus === 503);
-  assert.equal((await read()).changed, true);
-  assert.equal((await read()).changed, false);
-  assert.equal(calls.length, 6);
-});
-
-test("LiveRes periodically revalidates class metadata even without a result timestamp change", async t => {
-  t.mock.timers.enable({ apis: ["Date"], now: 1000000 });
-  const body = { ...responses.liveresClassResults.body, lastchanged: 5 };
-  const changes = { status: "OK", active: 1, lastchanged: [{ class: "Fixture Open", lastchanged: 5 }] };
-  const { transport, calls } = transportWith([
-    json(body, { ETag: 'W/"old"' }),
-    json(changes),
-    json({ ...body, splitcontrols: [{ code: 31, name: "New control" }] }, { ETag: 'W/"new"' })
-  ]);
-  const adapter = source("liveres", transport, { pollAfterMs: 60000 });
-  await adapter.getClassResults({ classId: "Fixture Open" });
-  t.mock.timers.setTime(1059999);
-  assert.equal((await adapter.getClassResults({ classId: "Fixture Open" })).changed, false);
-  t.mock.timers.setTime(1060000);
-  const result = await adapter.getClassResults({ classId: "Fixture Open" });
-  assert.equal(result.changed, true);
-  assert.equal(result.data.splitcontrols[0].name, "New control");
-  assert.equal(new URL(calls[1].url).searchParams.get("method"), "getclasseslastchanged");
-  assert.equal(new URL(calls[2].url).searchParams.get("method"), "getclassresults");
-  assert.equal(calls[2].headers["If-None-Match"], 'W/"old"');
+  assert.deepEqual(calls.map(call => new URL(call.url).searchParams.get("method")),
+    Array(5).fill("getclassresults"));
+  assert.deepEqual(calls.map(call => call.headers["If-None-Match"]),
+    [undefined, 'W/"results"', 'W/"results"', 'W/"results"', 'W/"updated"']);
 });
 
 test("native conditional GET preserves raw tags, metadata and independent cached snapshots", async () => {

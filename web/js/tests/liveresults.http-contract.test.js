@@ -53,8 +53,6 @@ test("LiveRes conditional HTTP contract", {
   const payload = JSON.parse(initial.body);
   assert.equal(payload.status, "OK");
   assert.ok(Array.isArray(payload.classes));
-  assert.equal(typeof payload.hash, "string");
-  assert.ok(payload.hash.length > 0);
   const etag = initial.response.headers.get("etag");
   assert.equal(etag, `W/"${createHash("sha256").update(initial.body).digest("hex")}"`,
     "Hash the complete encoded representation, not selected result fields");
@@ -81,7 +79,7 @@ test("LiveRes conditional HTTP contract", {
   for (const value of ['"different"', "malformed", "", `${etag}, malformed`]) {
     await t.test(`HTTP precedence for nonmatching header ${JSON.stringify(value)}`, async () => {
       const { response, body } = await request(
-        { last_hash: payload.hash }, { "If-None-Match": value });
+        { last_hash: "obsolete" }, { "If-None-Match": value });
       assert.equal(response.status, 200);
       assert.equal(JSON.parse(body).status, "OK");
       assert.ok(Array.isArray(JSON.parse(body).classes));
@@ -95,11 +93,11 @@ test("LiveRes conditional HTTP contract", {
     assert.equal(body, "");
   });
 
-  await t.test("legacy unchanged response remains JSON without a snapshot ETag", async () => {
-    const { response, body } = await request({ last_hash: payload.hash });
+  await t.test("legacy class hashes no longer select abbreviated responses", async () => {
+    const { response, body } = await request({ last_hash: "obsolete" });
     assert.equal(response.status, 200);
-    assert.deepEqual(JSON.parse(body), { status: "NOT MODIFIED", rt: payload.rt });
-    assert.equal(response.headers.get("etag"), null);
+    assert.deepEqual(JSON.parse(body), payload);
+    assert.equal(response.headers.get("etag"), etag);
   });
 
   await t.test("pretty formatting has its own representation validator", async () => {

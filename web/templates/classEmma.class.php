@@ -830,7 +830,7 @@ class Emma
 		return $this->getSplitsForClass($className, 1000);
 	}
 
-	function getLastPassings(int $num, $since = null, $sinceDbid = 0, $sinceControl = 0, $cursorV2 = false)
+	function getLastPassings(int $num, $since = null, $sinceDbid = 0, $sinceControl = 0)
 	{
 		$ret = array();
 		// $since is an adjusted timestamp from the client; reverse the offset before comparing raw DB times
@@ -839,13 +839,10 @@ class Emma
 			: $since;
 		$sinceDb = $sinceDb !== null ? mysqli_real_escape_string($this->m_Conn, $sinceDb) : null;
 		$sinceClause = $sinceDb !== null
-			? ($cursorV2
-				? "AND (results.changed, runners.dbid, results.control) > ('$sinceDb', " . (int)$sinceDbid . ", " . (int)$sinceControl . ")"
-				: "AND (results.changed, runners.dbid) > ('$sinceDb', " . (int)$sinceDbid . ")")
+			? "AND (results.changed, runners.dbid, results.control) > ('$sinceDb', " . (int)$sinceDbid . ", " . (int)$sinceControl . ")"
 			: "";
 		$orderDir = $since !== null ? "ASC" : "DESC";
-		$order = $cursorV2 ? "results.changed $orderDir, runners.dbid $orderDir, results.Control $orderDir"
-			: "results.changed $orderDir, runners.dbid, results.Control";
+		$order = "results.changed $orderDir, runners.dbid $orderDir, results.Control $orderDir";
 		$q = "SELECT 
 				runners.Name,
 				runners.dbid,
@@ -905,24 +902,20 @@ class Emma
 		return $ret;
 	}
 
-	function getRadioPassings($code, $lastUpdate, $maxNum, $sinceDbid = 0, $sinceControl = 0, $cursorV2 = false, $minBib = null, $maxBib = null)
+	function getRadioPassings($code, $lastUpdate, $maxNum, $sinceDbid = 0, $sinceControl = 0, $minBib = null, $maxBib = null)
 	{
 		$ret = array();
 		$code = (int)$code;
 		$maxNum = (int)$maxNum;
 		$lastUpdate = mysqli_real_escape_string($this->m_Conn, $lastUpdate);
-		$cursorClause = $cursorV2
-			? ($lastUpdate === '' ? '' : "AND (results.changed, results.dbid, results.control) > ('$lastUpdate', " . (int)$sinceDbid . ", " . (int)$sinceControl . ")")
-			: "AND (results.changed > '$lastUpdate')";
-		$orderDir = $cursorV2 && $lastUpdate !== '' ? 'ASC' : 'DESC';
-		$order = $cursorV2 ? "results.changed $orderDir, results.dbid $orderDir, results.control $orderDir" : "results.changed desc";
+		$cursorClause = $lastUpdate === '' ? '' : "AND (results.changed, results.dbid, results.control) > ('$lastUpdate', " . (int)$sinceDbid . ", " . (int)$sinceControl . ")";
+		$orderDir = $lastUpdate !== '' ? 'ASC' : 'DESC';
+		$order = "results.changed $orderDir, results.dbid $orderDir, results.control $orderDir";
 		$bibClause = '';
-		if ($cursorV2 || $code === -2) {
-			if ($minBib !== null)
-				$bibClause .= ' AND runners.bib >= ' . (int)$minBib;
-			if ($maxBib !== null)
-				$bibClause .= ' AND runners.bib <= ' . (int)$maxBib;
-		}
+		if ($minBib !== null)
+			$bibClause .= ' AND runners.bib >= ' . (int)$minBib;
+		if ($maxBib !== null)
+			$bibClause .= ' AND runners.bib <= ' . (int)$maxBib;
 		if ($code == -2) // Left in forest
 			$q = "SELECT runners.Name, runners.bib, runners.class, runners.Club, runners.ecardchecked, runners.ecard1, runners.ecard2, runners.dbid,
 			results2.Time, results.Status, results.Changed, results.Control, splitcontrols.name AS pname 
@@ -1736,36 +1729,6 @@ class Emma
 		if ($result = mysqli_query($this->m_Conn, $q)) {
 			while ($row = mysqli_fetch_array($result))
 				$ret[] = $row;
-			mysqli_free_result($result);
-		} else
-			die(mysqli_error($this->m_Conn));
-		return $ret;
-	}
-	function getClassesLastChanged()
-	{
-		$ret = array();
-		$q = "SELECT runners.class as class, MAX(results.changed) as lastchanged
-		FROM runners JOIN results ON runners.tavid = results.tavid AND runners.dbid = results.dbid
-		WHERE runners.tavid=" . $this->m_CompId . " GROUP BY runners.class ORDER BY class";
-
-		if ($result = mysqli_query($this->m_Conn, $q)) {
-			while ($row = mysqli_fetch_array($result))
-				$ret[] = $row;
-			mysqli_free_result($result);
-		} else
-			die(mysqli_error($this->m_Conn));
-		return $ret;
-	}
-	function getClassLastChanged($className)
-	{
-		$ret = "";
-		$q = "SELECT MAX(results.changed) as lastchanged
-		FROM runners JOIN results ON runners.tavid = results.tavid AND runners.dbid = results.dbid
-		WHERE runners.tavid=" . $this->m_CompId . " AND runners.class='" . mysqli_real_escape_string($this->m_Conn, $className) . "'";
-
-		if ($result = mysqli_query($this->m_Conn, $q)) {
-			$row = mysqli_fetch_row($result);
-			$ret = ($row ? $row[0] : "");
 			mysqli_free_result($result);
 		} else
 			die(mysqli_error($this->m_Conn));
