@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { responses } = require("./fixtures/results-retrieval-baseline.json");
 
 global.window = { LiveResults: { AjaxViewer: class AjaxViewer {} } };
+require("../liveresults.common.js");
 require("../liveresults.time4o.js");
 require("../liveresults.source.js");
 const { JsonTransport, RetrievalError, createSource } = window.LiveResults;
@@ -47,6 +48,7 @@ function source(provider, transport, options = {}) {
     baseUrl: provider === "liveres" ? "https://fixture.example/api.php" : "https://fixture.example/",
     normalizeTime4oClasses: normalizer.Time4oClassesToLiveres.bind(normalizer),
     normalizeTime4oResults: normalizer.Time4oResultsToLiveres.bind(normalizer),
+    normalizeTime4oRelay: normalizer.Time4oRelayResultsToLiveres.bind(normalizer),
     normalizeTime4oClub: normalizer.Time4oClubResultsToLiveres.bind(normalizer),
     normalizeTime4oRunners: normalizer.Time4oEntryListToLiveres.bind(normalizer),
     radioBaseUrl: "https://fixture.example/radioapi.php",
@@ -132,6 +134,83 @@ test("Time4o radio applies bib filters even when entries are unchanged", async (
   assert.equal(filtered.changed, true);
   assert.equal(filtered.data.passings.length, 0);
   assert.throws(() => adapter.getRadioPassings({ code: -2, classes, minBib: 10, maxBib: 2 }), RetrievalError);
+});
+
+test("LiveRes special result operations use independent conditional resources and preserve options", async () => {
+  const grouped = { status: "OK", className: "plainresults", results: [{ className: "Open", results: [] }] };
+  const relay = { status: "OK", className: "Relay", legs: 0, relayresults: [] };
+  const splits = { status: "OK", className: "Open", results: [], splitcontrols: [] };
+  const course = { status: "OK", className: "course::2", results: [], splitcontrols: [] };
+  const control = { status: "OK", splitcontrols: [] };
+  const { transport, calls } = transportWith([
+    json(grouped, { ETag: '"all"' }), unchanged(),
+    json(grouped), json(grouped), json(relay, { ETag: '"relay"' }), unchanged(),
+    json(splits), json(course), json(control)
+  ]);
+  const adapter = source("liveres", transport);
+  await adapter.getAllResults({ classMask: "A & B" });
+  assert.equal((await adapter.getAllResults({ classMask: "A & B" })).changed, false);
+  await adapter.getAllResults({ includeTotal: true });
+  await adapter.getStartList();
+  await adapter.getRelayResults({ className: "Relay" });
+  assert.equal((await adapter.getRelayResults({ className: "Relay" })).changed, false);
+  await adapter.getCourseSplits({ className: "Open", courseId: -1 });
+  await adapter.getCourseResults({ courseId: 2, noSplits: true, includeTotal: true });
+  await adapter.getSplitControls();
+  assert.equal(calls[1].headers["If-None-Match"], '"all"');
+  assert.equal(calls[5].headers["If-None-Match"], '"relay"');
+  const addresses = calls.map(call => new URL(call.url));
+  assert.equal(addresses[0].searchParams.get("classmask"), "A & B");
+  assert.equal(addresses[2].searchParams.get("includetotal"), "true");
+  assert.equal(addresses[3].searchParams.get("method"), "getstartlist");
+  assert.equal(addresses[6].searchParams.get("course"), "-1");
+  assert.equal(addresses[7].searchParams.get("class"), "course::2");
+  assert.equal(addresses[7].searchParams.has("includetotal"), false);
+  assert.equal(addresses[8].searchParams.get("method"), "getsplitcontrols");
+});
+
+test("Time4o special results re-normalize classes, isolate variants and map relay identifiers", async () => {
+  const classes = normalizer.Time4oClassesToLiveres(responses.time4oClasses.body).classes;
+  const relayClasses = [{ ...classes[0], id: "relay.1", className: "Relay-1", isRelay: true, legs: 1 }];
+  const entries = structuredClone(responses.time4oEntries.body);
+  const relayEntries = structuredClone(entries);
+  relayEntries.data[0].raceClassId = "relay.1";
+  relayEntries.data[0].leg = { number: 1 };
+  const { transport, calls } = transportWith([
+    json(entries, { ETag: '"entries"' }), unchanged(),
+    json(entries), json(relayEntries, { ETag: '"relay"' }), unchanged()
+  ]);
+  const adapter = source("time4o", transport);
+  const first = await adapter.getAllResults({ classes });
+  assert.equal(first.data.results[0].className, "Fixture Open");
+  const renamed = structuredClone(classes);
+  renamed[0].className = "Renamed";
+  const next = await adapter.getAllResults({ classes: renamed });
+  assert.equal(next.changed, true);
+  assert.equal(next.data.results[0].className, "Renamed");
+  assert.equal((await adapter.getStartList({ classes })).data.className, "startlist");
+  const relay = await adapter.getRelayResults({ classId: "relay.1", className: "Relay-1", classes: relayClasses });
+  assert.equal(relay.data.relayresults[0].results.length, 1);
+  assert.equal(new URL(calls[3].url).searchParams.get("raceClassId"), "relay.all");
+  assert.equal((await adapter.getRelayResults({ classId: "relay.1", className: "Relay-1", classes: relayClasses })).changed, false);
+});
+
+test("unsupported special operations fail explicitly and Time4o hybrid splits use associated LiveRes", async () => {
+  const { transport, calls } = transportWith([
+    json({ status: "OK", className: "Open", results: [], splitcontrols: [] })
+  ]);
+  const emma = source("emma", transport);
+  assert.throws(() => emma.getStartList(), error => error.kind === "unsupported");
+  assert.throws(() => emma.getRelayResults({ className: "Relay" }), error => error.kind === "unsupported");
+  const time4o = source("time4o", transport);
+  assert.throws(() => time4o.getCourseResults({ courseId: 1 }), error => error.kind === "unsupported");
+  assert.throws(() => time4o.getCourseSplits({ className: "Open", courseId: 1 }), error => error.kind === "unsupported");
+  const hybrid = source("time4o", transport, { splitBaseUrl: "https://fixture.example/api.php", splitCompetitionId: 123 });
+  await hybrid.getCourseSplits({ className: "Open", courseId: 1 });
+  const url = new URL(calls[0].url);
+  assert.equal(url.searchParams.get("comp"), "123");
+  assert.equal(url.searchParams.get("method"), "getclasscoursesplits");
+  assert.throws(() => hybrid.getCourseResults({ courseId: "bad" }), error => error.kind === "unsupported");
 });
 
 test("passing full-body recovery keeps the nonmatching conditional sentinel", async () => {

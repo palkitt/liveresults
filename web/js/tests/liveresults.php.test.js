@@ -140,6 +140,27 @@ test("isolated LiveRes PHP endpoints", {
     }
   });
 
+  await t.test("special result adapters revalidate actual PHP representations", async () => {
+    const source = window.LiveResults.createSource({
+      provider: "liveres", baseUrl: new URL("api.php", base).href, competitionId: "1", language: "en"
+    });
+    const operations = [
+      () => source.getRelayResults({ className: "Fixture Relay" }),
+      () => source.getAllResults(), () => source.getStartList(),
+      () => source.getCourseResults({ courseId: 1 }),
+      () => source.getCourseSplits({ className: "Fixture Open", courseId: 1 }),
+      () => source.getSplitControls()
+    ];
+    for (const operation of operations) {
+      const first = await operation();
+      const unchanged = await operation();
+      assert.equal(first.meta.httpStatus, 200);
+      assert.equal(unchanged.meta.httpStatus, 304);
+      assert.equal(unchanged.changed, false);
+      assert.deepEqual(unchanged.data, first.data);
+    }
+  });
+
   await t.test("all mapped read representations support unchanged HTTP responses", async () => {
     for (const [method, parameters, radio = false] of [
       ["getclasses", {}], ["getclassresults", { class: "Fixture Open", unformattedTimes: "true" }],

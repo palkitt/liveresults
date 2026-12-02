@@ -2,9 +2,9 @@
 
 ## Status
 
-Steps 1-5 are accepted and committed. Step 6 migrates runners and passing
-streams and is awaiting review. Other special result views remain on their
-existing paths.
+Steps 1-6 are accepted and committed. Step 7 migrates the remaining in-scope
+result views and is awaiting review. Final performance and deployment
+verification remain for Step 8.
 See the [measured baseline](json-retrieval-baseline.md) for pre-migration behavior.
 
 Existing conversion behavior is protected by focused tests. The new
@@ -505,3 +505,33 @@ Deploy both PHP endpoints and the updated competition data layer before or
 atomically with the source, viewer, radio and message scripts and their page
 references (version `20261201-4`). Roll clients back together if needed; the
 legacy endpoint paths remain available.
+
+## 10. Special results and dependent pages (Step 7 review)
+
+Relay, grouped start-list and all-class views, course results, course splits,
+and split-control reads use the shared source. LiveRes supplies these
+operations directly; Time4o normalizes relay and grouped entries using class
+metadata. Time4o course splits require an explicitly configured associated
+LiveRes competition; its course results and split-control reads are
+unsupported. Emma does not support these special result operations. An
+unsupported selection reports an error instead of returning an empty result.
+
+Course results use the managed result polling lifecycle without multiday
+totals. Relay, grouped views and course splits remain one-shot reads. Changing
+selection or pausing cancels in-flight reads; an incomplete one-shot selection
+resumes when updates resume. A cached conditional response can render again
+when revisiting a one-shot view. Time4o's grouped modes use separate cache
+variants even when their upstream URL is identical. The standalone start-list
+page uses the runners operation for its existing one-shot read.
+
+The targeted Node suite passed 101 tests, including the isolated PHP fixture
+and conditional requests for special adapters. Focused ESLint, changed PHP
+page syntax checks and whitespace checks passed. Browser smoke checks used the
+actual viewer and DataTables scripts with synthetic responses for grouped
+views, relay, course views and the standalone start list. They did not exercise
+a live database or hosted provider; staging and performance checks remain for
+Step 8. The remaining jQuery requests in these scripts are the RaceSplitter
+CSV download and message-related writes, outside this JSON-read migration.
+
+Deploy the updated source, viewer, radio and Time4o scripts with their page
+references, version `20261201-5`; roll client assets back together if needed.

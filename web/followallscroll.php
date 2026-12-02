@@ -133,12 +133,12 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 	<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap">
 	<link rel="stylesheet" type="text/css" href="css/style-liveres.css">
 	<script src="<?= $DataTablesURL ?>datatables.min.js"></script>
-	<script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-4"></script>
+	<script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-5"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
 	<?php if ($isTime4oComp) { ?>
-		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
+		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js?v=20261201-5"></script>
 	<?php } ?>
-	<script src="js/liveresults.source.js?v=20261201-4"></script>
+	<script src="js/liveresults.source.js?v=20261201-5"></script>
 	<script language="javascript" type="text/javascript">
 		var Resources = {
 			_TITLE: "<?= $_TITLE ?>",

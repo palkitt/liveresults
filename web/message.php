@@ -38,9 +38,9 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 	<script language="javascript" type="text/javascript" src="js/messages.js?v=20261201-4"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
 	<?php if ($isTime4oComp) { ?>
-		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
+		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js?v=20261201-5"></script>
 	<?php } ?>
-	<script src="js/liveresults.source.js?v=20261201-4"></script>
+	<script src="js/liveresults.source.js?v=20261201-5"></script>
 
 	<script language="javascript" type="text/javascript">
 		var runnerStatus = Array();

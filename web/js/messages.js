@@ -18,7 +18,6 @@ var Messages;
       this.runnerListRequest = null;
       this.runnerListFailures = 0;
       this.runnerListError = null;
-      this.lastRunnerListHash = "";
       this.classesSource = null;
       this.runnerStatus = [];
       this.currentTable = null;

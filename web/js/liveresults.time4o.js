@@ -147,7 +147,7 @@
 
   AjaxViewer.prototype.Time4oRelayResultsToLiveres = function (payload, className, classes) {
     const entries = (payload?.data ?? []).map(entry => this.normalizeEntry(entry,
-      classes.find(c => c.id === entry?.raceClassId)));
+      classes.find(c => c.id === entry?.raceClassId))).filter(entry => entry != null);
     const currentClass = classes.find(c => c.className === className);
     const classNameClean = className.replace(/-[0-9]{1,2}$/, '');
 

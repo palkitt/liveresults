@@ -24,7 +24,7 @@ function setup(sequence, provider = "liveres", messages = false,
       on(name, fn) { events[name]?.push(fn); return chain; },
       html(value) { element.value = value; element.writes++; return chain; },
       text(value) { element.value = value; element.writes++; return chain; },
-      removeClass() { return chain; }, addClass() { return chain; }, show() { return chain; },
+      removeClass() { return chain; }, addClass() { return chain; }, show() { return chain; }, hide() { return chain; },
       hasClass() { return false; },
       attr(name, value) { element.attrs = { ...element.attrs, [name]: value }; return chain; },
       removeAttr() { return chain; },
@@ -677,17 +677,140 @@ test("club split-column changes rebuild instead of updating an incompatible tabl
   assert.deepEqual(rendered, [0, 2]);
 });
 
-test("legacy special-view replies cannot overwrite a subsequently selected class", async () => {
-  const { viewer, ajaxCalls } = setup([
+test("special-view replies cannot overwrite a subsequently selected class", async () => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const { viewer, calls } = setup([
+    delayed,
     Response.json({ status: "OK", className: "A", results: [], splitcontrols: [] })
   ]);
   const rendered = [];
   viewer.updateClassResults = data => rendered.push(data.className);
-  viewer.chooseClass("course::1");
-  assert.equal(ajaxCalls.length, 1);
+  viewer.updateRelayResults = () => rendered.push("relay");
+  const old = viewer.viewRelayResults("Relay");
+  await Promise.resolve();
+  await Promise.resolve();
   await viewer.chooseClass("A");
-  ajaxCalls[0].success({ status: "OK", className: "course::1", results: [] }, "success", {});
+  release(Response.json({ status: "OK", className: "Relay", legs: 0, relayresults: [] }));
+  await old;
+  assert.equal(calls[0].signal.aborted, true);
   assert.deepEqual(rendered, ["A"]);
+});
+
+test("grouped views and standalone start list use one-shot conditional sources", async () => {
+  const grouped = { status: "OK", className: "plainresults", results: [] };
+  const { viewer, calls, timers, ajaxCalls } = setup([
+    Response.json(grouped, { headers: { ETag: '"all"' } }), new Response(null, { status: 304 }),
+    Response.json(responses.liveresRunners.body, { headers: { ETag: '"runners"' } }),
+    new Response(null, { status: 304 })
+  ]);
+  const rendered = [];
+  viewer.updateClassResults = data => rendered.push(data.className);
+  viewer.handleUpdateStartList = data => rendered.push(data.runners[0].name);
+  await viewer.chooseClass("plainresults");
+  await viewer.chooseClass("plainresults");
+  await viewer.updateStartList();
+  await viewer.updateStartList();
+  assert.deepEqual(rendered, ["plainresults", "plainresults", "Fixture Runner", "Fixture Runner"]);
+  assert.equal(calls[1].headers["If-None-Match"], '"all"');
+  assert.equal(calls[3].headers["If-None-Match"], '"runners"');
+  assert.equal(timers.size, 0);
+  assert.equal(ajaxCalls.length, 0);
+});
+
+test("course results use the managed lifecycle without multi-day totals", async () => {
+  const body = { status: "OK", className: "course::2", results: [], splitcontrols: [], lastchanged: 0 };
+  const { viewer, calls, timers } = setup([
+    Response.json(body, { headers: { ETag: '"course"' } }),
+    new Response(null, { status: 304, headers: { "X-LiveResults-Poll-After": "0" } })
+  ]);
+  viewer.isMultiDayEvent = true;
+  const rendered = [];
+  viewer.updateClassResults = data => rendered.push(data.className);
+  await viewer.chooseClass("course::2");
+  await viewer.loadResultView();
+  assert.deepEqual(rendered, ["course::2"]);
+  assert.equal(new URL(calls[0].url).searchParams.get("class"), "course::2");
+  assert.equal(new URL(calls[0].url).searchParams.has("includetotal"), false);
+  assert.equal(calls[1].headers["If-None-Match"], '"course"');
+  assert.equal(timers.size, 0);
+});
+
+test("unsupported course views report an error without polling", async () => {
+  const { viewer, errors, timers, calls } = setup([], "emma");
+  await viewer.chooseClass("course::2");
+  assert.equal(viewer.resultError.kind, "unsupported");
+  assert.equal(errors.length, 1);
+  assert.equal(calls.length, 0);
+  assert.equal(timers.size, 0);
+});
+
+test("relay waits for Time4o class metadata and split views retain their parameters", async () => {
+  const { viewer } = setup([], "time4o");
+  let release;
+  viewer.classListRequest = new Promise(resolve => { release = resolve; });
+  const seen = [];
+  viewer.resultsSource = {
+    getRelayResults: async options => {
+      seen.push(options);
+      return { data: { status: "OK", className: "Relay", legs: 0, relayresults: [] },
+        meta: { receivedAt: 1, pollAfterMs: 1000 } };
+    },
+    getCourseSplits: async options => {
+      seen.push(options);
+      return { data: { status: "OK", className: "Open", results: [], splitcontrols: [] },
+        meta: { receivedAt: 1, pollAfterMs: 1000 } };
+    }
+  };
+  viewer.updateRelayResults = () => {};
+  viewer.updateSplitTimeResults = () => {};
+  const relay = viewer.viewRelayResults("Relay-1");
+  await Promise.resolve();
+  assert.equal(seen.length, 0);
+  viewer.activeClasses = [{ className: "Relay-1", id: "relay.1", isRelay: true }];
+  release();
+  await relay;
+  assert.equal(seen[0].classId, "relay.1");
+  viewer.showEcardTimes = true;
+  await viewer.viewSplitTimeResults("Open", -1);
+  assert.equal(seen[1].className, "Open");
+  assert.equal(seen[1].courseId, -1);
+});
+
+test("Time4o hybrid split reads do not wait for unrelated class metadata", async () => {
+  const { viewer } = setup([], "time4o");
+  viewer.classListRequest = new Promise(() => {});
+  viewer.showEcardTimes = true;
+  let requested = false;
+  viewer.resultsSource = { getCourseSplits: async () => {
+    requested = true;
+    return { data: { status: "OK", className: "Open", results: [], splitcontrols: [] },
+      meta: { receivedAt: 1, pollAfterMs: 1000 } };
+  } };
+  viewer.updateSplitTimeResults = () => {};
+  await viewer.viewSplitTimeResults("Open", 2);
+  assert.equal(requested, true);
+});
+
+test("pausing and resuming a one-shot view rejects stale data and restarts its request", async () => {
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const body = name => ({ status: "OK", className: "Relay", legs: 0, relayresults: [], label: name });
+  const { viewer, calls } = setup([delayed, Response.json(body("new"))]);
+  const rendered = [];
+  viewer.updateRelayResults = data => rendered.push(data.label);
+  viewer.updateLastPassings = () => {};
+  viewer.updateClassList = () => {};
+  const old = viewer.viewRelayResults("Relay");
+  await Promise.resolve();
+  await Promise.resolve();
+  viewer.setAutomaticUpdate(false);
+  viewer.setAutomaticUpdate(true);
+  release(Response.json(body("old")));
+  await old;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls[0].signal.aborted, true);
+  assert.deepEqual(rendered, ["new"]);
 });
 
 test("pause aborts an in-flight result and resume loads the selected view again", async () => {

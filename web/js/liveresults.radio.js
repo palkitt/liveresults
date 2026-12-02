@@ -617,18 +617,18 @@
 
   // Request data for start list
   AjaxViewer.prototype.updateStartList = function () {
-    var _this = this;
-    if (true) {
-      $.ajax({
-        url: this.apiURL,
-        data: "comp=" + this.competitionId + "&method=getrunners",
-        success: function (data) {
-          _this.handleUpdateStartList(data);
-        },
-        error: function () { },
-        dataType: "json"
-      });
-    }
+    if (this.startListRequest)
+      return this.startListRequest;
+    this.startListRequest = Promise.resolve().then(() => this.getResultsSource().getRunners()).then(result => {
+      this.handleUpdateStartList(result.data);
+      return result;
+    }).catch(error => {
+      console.error("Failed to load start list:", error);
+      $('#startList').html('<tbody><tr><td>' +
+        this.resourceText("_RESULTSLOADFAILED", "Failed to load results") + '</td></tr></tbody>');
+      return null;
+    }).finally(() => { this.startListRequest = null; });
+    return this.startListRequest;
   };
 
 

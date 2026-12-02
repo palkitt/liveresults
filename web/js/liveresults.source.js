@@ -43,12 +43,12 @@
     }
 
     async request({ url, resource, signal, normalize, pollAfterMs = 60000, outgoingEtag = tag => tag,
-      dependency = null, fullBodyEtag = null, cacheGroup = null }) {
+      dependency = null, fullBodyEtag = null, cacheGroup = null, variant = null }) {
       const address = new URL(url);
       address.hash = "";
       address.searchParams.sort();
       const key = JSON.stringify([resource.provider, resource.competitionId, resource.language,
-        resource.operation, address.href]);
+        resource.operation, address.href, variant]);
       const cached = this.snapshots.get(key);
       const controller = new AbortController();
       const abort = () => controller.abort(signal.reason);
@@ -145,7 +145,7 @@
 
   function createSource({ provider, baseUrl, competitionId, language = "en", pollAfterMs = 60000,
     radioBaseUrl, normalizeTime4oClasses, normalizeTime4oResults, normalizeTime4oClub, normalizeTime4oRunners,
-    normalizeEmmaPassings,
+    normalizeEmmaPassings, normalizeTime4oRelay, splitBaseUrl, splitCompetitionId,
     transport = new JsonTransport() }) {
     if (!["liveres", "time4o", "emma"].includes(provider))
       throw new Error(`Unsupported results source: ${provider}`);
@@ -203,7 +203,7 @@
       const requestResource = { ...resource, operation };
       if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 0))
         throw new RetrievalError("Invalid configured polling interval", requestResource);
-      const isClass = operation === "getClassResults";
+      const isClass = operation !== "getClubResults";
       const normalizationClasses = classes === undefined ? undefined : structuredClone(classes);
       let address;
       if (provider === "liveres") {
@@ -317,6 +317,114 @@
       if (intervalMs !== undefined && (!Number.isSafeInteger(intervalMs) || intervalMs < 0))
         throw new RetrievalError("Invalid configured polling interval", { ...resource, operation });
       return intervalMs ?? pollAfterMs;
+    }
+
+    function specialRequest(operation, { signal, classId, className, courseId, includeTotal = false,
+      classMask, classes, timeZone, intervalMs } = {}) {
+      const requestResource = { ...resource, operation };
+      const unsupported = message => {
+        throw new RetrievalError(message, requestResource, "unsupported");
+      };
+      const required = (value, label) => {
+        if (!["string", "number"].includes(typeof value) || String(value).length === 0 ||
+          (typeof value === "number" && !Number.isFinite(value)))
+          throw new RetrievalError(`${label} is required`, requestResource);
+        return String(value);
+      };
+      if (operation === "getCourseSplits" && provider === "time4o") {
+        if (!splitBaseUrl || !/^[1-9]\d*$/.test(String(splitCompetitionId)) ||
+          !Number.isSafeInteger(Number(splitCompetitionId)))
+          return unsupported("Course splits require an associated LiveRes competition");
+        return createSource({ provider: "liveres", baseUrl: splitBaseUrl, competitionId: splitCompetitionId,
+          language, pollAfterMs, transport }).getCourseSplits({ signal, className, courseId, intervalMs });
+      }
+      if (provider === "emma" || (provider === "time4o" &&
+        ["getCourseResults", "getCourseSplits", "getSplitControls"].includes(operation)))
+        return unsupported("Result operation is not supported");
+      const metadata = classes === undefined ? undefined : structuredClone(classes);
+      let address;
+      let type;
+      if (provider === "liveres") {
+        address = new URL(url);
+        const methods = { getRelayResults: "getrelayresults", getStartList: "getstartlist",
+          getAllResults: "getplainresults", getCourseSplits: "getclasscoursesplits",
+          getSplitControls: "getsplitcontrols" };
+        address.searchParams.set("method", methods[operation]);
+        if (operation === "getRelayResults" || operation === "getCourseSplits")
+          address.searchParams.set("class", required(className, "Class name"));
+        if (operation === "getRelayResults" || operation === "getAllResults")
+          address.searchParams.set("unformattedTimes", "true");
+        if (operation === "getAllResults") {
+          if (classMask !== undefined)
+            address.searchParams.set("classmask", required(classMask, "Class mask"));
+          else if (includeTotal)
+            address.searchParams.set("includetotal", "true");
+        }
+        if (operation === "getCourseSplits")
+          address.searchParams.set("course", required(courseId, "Course identifier"));
+      } else {
+        address = new URL(`race/${encodeURIComponent(resource.competitionId)}/entry`, base);
+        if (operation === "getRelayResults") {
+          const id = required(classId, "Relay class identifier");
+          required(className, "Relay class name");
+          if (!id.endsWith(".1"))
+            throw new RetrievalError("Expected first-leg relay class identifier", requestResource);
+          address.searchParams.set("raceClassId", id.slice(0, -2) + ".all");
+        } else {
+          type = operation === "getStartList" ? "startlist" :
+            classMask !== undefined ? "plainresultsclass_" + required(classMask, "Class mask") :
+              includeTotal ? "plainresultstotal" : "plainresults";
+        }
+      }
+      const variant = provider === "time4o" ? JSON.stringify([type, className]) : null;
+      return transport.request({
+        url: address.href, resource: requestResource, signal, outgoingEtag, variant,
+        pollAfterMs: checkInterval(intervalMs, operation),
+        dependency: provider === "time4o" ? JSON.stringify([metadata, timeZone]) : null,
+        normalize(payload) {
+          let result = payload;
+          if (provider === "time4o") {
+            if (!Array.isArray(payload.data) || !Array.isArray(metadata))
+              throw new Error("Expected Time4o entries and class metadata");
+            const entries = payload.data.map(entry =>
+              entry && typeof entry.raceClassId === "number" ?
+                { ...entry, raceClassId: String(entry.raceClassId) } : entry);
+            if (operation === "getRelayResults") {
+              if (typeof normalizeTime4oRelay !== "function")
+                throw new Error("Time4o relay normalizer is not loaded");
+              if (!metadata.some(item => item.className === className && item.isRelay))
+                throw new Error("Time4o relay class metadata is unavailable");
+              result = normalizeTime4oRelay({ ...payload, data: entries }, className, metadata);
+            } else {
+              if (typeof normalizeTime4oResults !== "function")
+                throw new Error("Time4o result normalizer is not loaded");
+              result = normalizeTime4oResults({ ...payload, data: entries, type }, metadata);
+            }
+          } else if (payload.status !== "OK")
+            throw new Error("Expected a successful result response");
+          if (operation === "getRelayResults") {
+            if (!Number.isInteger(result.legs) || result.legs < 0 || !Array.isArray(result.relayresults) ||
+              result.relayresults.length !== result.legs ||
+              result.relayresults.some(leg => !leg || !Array.isArray(leg.results)))
+              throw new Error("Expected relay legs and results");
+          } else if (operation === "getSplitControls") {
+            if (!Array.isArray(result.splitcontrols))
+              throw new Error("Expected split controls");
+          } else {
+            if (!Array.isArray(result.results))
+              throw new Error("Expected results");
+            if (typeof result.className !== "string")
+              throw new Error("Expected result class name");
+            if (operation === "getCourseSplits" && !Array.isArray(result.splitcontrols))
+              throw new Error("Expected course split controls");
+            if (["getStartList", "getAllResults"].includes(operation) &&
+              result.results.some(group => !group || typeof group.className !== "string" ||
+                !Array.isArray(group.results)))
+              throw new Error("Expected grouped results");
+          }
+          return result;
+        }
+      });
     }
 
     function runnersRequest(operation, { signal, classes, timeZone, intervalMs, dependencyExtra = null } = {}) {
@@ -464,6 +572,29 @@
       },
       getClubResults({ clubId, ...options } = {}) {
         return resultsRequest("getClubResults", { ...options, id: clubId });
+      },
+      getRelayResults(options = {}) {
+        return specialRequest("getRelayResults", options);
+      },
+      getStartList(options = {}) {
+        return specialRequest("getStartList", options);
+      },
+      getAllResults(options = {}) {
+        return specialRequest("getAllResults", options);
+      },
+      getCourseResults({ courseId, ...options } = {}) {
+        if (provider !== "liveres")
+          throw new RetrievalError("Course results are not supported", { ...resource, operation: "getCourseResults" }, "unsupported");
+        if (!["string", "number"].includes(typeof courseId) || !/^-?\d+$/.test(String(courseId)) ||
+          !Number.isSafeInteger(Number(courseId)))
+          throw new RetrievalError("Course identifier is required", { ...resource, operation: "getCourseResults" });
+        return resultsRequest("getCourseResults", { ...options, includeTotal: false, id: "course::" + courseId });
+      },
+      getCourseSplits(options = {}) {
+        return specialRequest("getCourseSplits", options);
+      },
+      getSplitControls(options = {}) {
+        return specialRequest("getSplitControls", options);
       },
       getRunners(options = {}) {
         return runnersRequest("getRunners", options);
