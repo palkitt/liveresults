@@ -1,0 +1,220 @@
+{
+  "description": "Synthetic current-response examples, not production captures or a finalized adapter contract. All names, identifiers, cards, and timestamps are fictional. Hashes and ETags are opaque fixture tokens.",
+  "responses": {
+    "liveresClasses": {
+      "httpStatus": 200,
+      "headers": {
+        "content-type": "application/json; charset=utf-8",
+        "access-control-allow-origin": "*",
+        "access-control-expose-headers": "Date",
+        "cache-control": "max-age=59"
+      },
+      "body": {
+        "status": "OK",
+        "classes": [{ "className": "Fixture Open", "courses": [1] }],
+        "courses": [{ "No": 1, "Name": "Fixture Course" }],
+        "infotext": "",
+        "numberOfRunners": "1",
+        "numberOfStartedRunners": "1",
+        "numberOfFinishedRunners": "1",
+        "hash": "fixture-classes",
+        "rt": 60
+      }
+    },
+    "liveresLegacyUnchanged": {
+      "httpStatus": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": { "status": "NOT MODIFIED", "rt": 60 }
+    },
+    "time4oClasses": {
+      "httpStatus": 200,
+      "headers": {
+        "etag": "\"fixture-time4o-classes\"",
+        "cache-control": "no-cache, private",
+        "access-control-allow-origin": "*",
+        "access-control-expose-headers": "Etag, Date"
+      },
+      "body": {
+        "data": [
+          {
+            "id": "fixture-class",
+            "name": "Fixture Open",
+            "eventForm": "Individual",
+            "resultListMode": "Ordered",
+            "startType": "Interval",
+            "timingStartTimeSource": "Timing",
+            "firstStart": "2026-01-01T10:00:00+01:00",
+            "cardTypes": [],
+            "showLapTimes": false,
+            "intermediateControls": {}
+          }
+        ]
+      }
+    },
+    "time4oUnchanged": {
+      "httpStatus": 304,
+      "headers": { "etag": "\"fixture-time4o-classes\"" },
+      "body": null
+    },
+    "emmaClasses": {
+      "httpStatus": 200,
+      "headers": {
+        "etag": "\"fixture-emma-classes\"",
+        "cache-control": "public, max-age=30, stale-while-revalidate=30, stale-if-error=600",
+        "access-control-allow-origin": "*",
+        "access-control-expose-headers": "date,etag"
+      },
+      "body": { "classes": ["Fixture Open"] }
+    },
+    "emmaUnchanged": {
+      "httpStatus": 304,
+      "headers": { "etag": "\"fixture-emma-classes\"" },
+      "body": null
+    },
+    "liveresClassResults": {
+      "httpStatus": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": {
+        "status": "OK",
+        "className": "Fixture Open",
+        "distance": "3.0 km",
+        "splitcontrols": [],
+        "results": [
+          {
+            "place": "1",
+            "name": "Fixture Runner",
+            "bib": 1,
+            "club": "Fixture Club",
+            "dbid": "1",
+            "pace": "40000",
+            "result": "120000",
+            "status": 0,
+            "timeplus": "0",
+            "changed": 1767259200,
+            "start": 3600000,
+            "progress": 100,
+            "splits": {}
+          }
+        ],
+        "lastchanged": 1767259200,
+        "infotext": "",
+        "hash": "fixture-class-results",
+        "rt": 5,
+        "active": 1
+      }
+    },
+    "time4oEntries": {
+      "httpStatus": 200,
+      "headers": { "etag": "\"fixture-time4o-entries\"" },
+      "body": {
+        "data": [
+          {
+            "raceClassId": "fixture-class",
+            "person": { "id": "fixture-person", "name": "Fixture Runner" },
+            "organisation": { "id": "fixture-club", "name": "Fixture Club" },
+            "start": { "bibNo": 1, "startTime": "2026-01-01T10:00:00+01:00" },
+            "status": { "status": "OK" },
+            "position": 1,
+            "time": {
+              "startTime": "2026-01-01T10:00:00+01:00",
+              "time": 1200000,
+              "behind": 0
+            },
+            "intermediateTimes": {}
+          }
+        ]
+      }
+    },
+    "liveresRunners": {
+      "httpStatus": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": {
+        "status": "OK",
+        "runners": [
+          {
+            "dbid": 1,
+            "bib": 1,
+            "status": 0,
+            "name": "Fixture Runner",
+            "club": "Fixture Club",
+            "start": "10:00:00",
+            "class": "Fixture Open",
+            "ecard1": 0,
+            "ecard2": 0,
+            "starttime": 3600000,
+            "checked": 0
+          }
+        ],
+        "hash": "fixture-runners",
+        "rt": 5,
+        "active": 1
+      }
+    },
+    "liveresPassings": {
+      "httpStatus": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": {
+        "status": "OK",
+        "passings": [
+          {
+            "passtime": "10:20:00",
+            "runnerName": "Fixture Runner",
+            "bib": "1",
+            "class": "Fixture Open",
+            "control": 1000,
+            "controlName": "Finish",
+            "status": 0,
+            "place": 1,
+            "time": "20:00"
+          }
+        ],
+        "since": "2026-01-01 10:20:00",
+        "since_dbid": 1,
+        "rt": 5
+      }
+    },
+    "liveresRadioDelta": {
+      "httpStatus": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": {
+        "status": "OK",
+        "passings": [
+          {
+            "passtime": "10:20:00",
+            "name": "Fixture Runner",
+            "dbid": "1",
+            "bib": "1",
+            "club": "Fixture Club",
+            "class": "Fixture Open",
+            "control": 1000,
+            "controlName": "Finish",
+            "time": "20:00",
+            "status": "0",
+            "compName": "Fixture Competition",
+            "rank": 1,
+            "timeDiff": -1
+          }
+        ],
+        "hash": "2026-01-01 10:20:00",
+        "rt": 5,
+        "active": 1
+      }
+    },
+    "emptyLiveresClass": {
+      "httpStatus": 200,
+      "headers": { "content-type": "application/json; charset=utf-8" },
+      "body": {
+        "status": "OK",
+        "className": "Fixture Empty",
+        "distance": "",
+        "splitcontrols": [],
+        "results": [],
+        "lastchanged": 0,
+        "infotext": "",
+        "hash": "fixture-empty-class",
+        "rt": 5,
+        "active": 0
+      }
+    }
+  }
+}

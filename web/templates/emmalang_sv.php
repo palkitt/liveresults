@@ -39,6 +39,9 @@ $_FIRSTPAGEARCHIVE = "Arkiv";
 
 //new 2.0
 $_LOADINGRESULTS = "Laddar resultat...";
+$_RESULTSLOADFAILED = "Kunde inte ladda resultat";
+$_RESULTSUPDATEFAILED = "Kunde inte uppdatera resultat";
+$_UPDATEERROR = "Fel";
 $_ON = "På";
 $_OFF = "Av";
 $_TEXTSIZE = "Textstorlek";

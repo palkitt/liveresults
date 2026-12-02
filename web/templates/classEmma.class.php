@@ -830,17 +830,19 @@ class Emma
 		return $this->getSplitsForClass($className, 1000);
 	}
 
-	function getLastPassings(int $num, $since = null, $sinceDbid = 0)
+	function getLastPassings(int $num, $since = null, $sinceDbid = 0, $sinceControl = 0)
 	{
 		$ret = array();
 		// $since is an adjusted timestamp from the client; reverse the offset before comparing raw DB times
 		$sinceDb = ($since !== null && $this->m_TimeDiff != 0)
 			? date("Y-m-d H:i:s", strtotime($since) - $this->m_TimeDiff)
 			: $since;
+		$sinceDb = $sinceDb !== null ? mysqli_real_escape_string($this->m_Conn, $sinceDb) : null;
 		$sinceClause = $sinceDb !== null
-			? "AND (results.changed, runners.dbid) > ('$sinceDb', " . (int)$sinceDbid . ")"
+			? "AND (results.changed, runners.dbid, results.control) > ('$sinceDb', " . (int)$sinceDbid . ", " . (int)$sinceControl . ")"
 			: "";
 		$orderDir = $since !== null ? "ASC" : "DESC";
+		$order = "results.changed $orderDir, runners.dbid $orderDir, results.Control $orderDir";
 		$q = "SELECT 
 				runners.Name,
 				runners.dbid,
@@ -884,7 +886,7 @@ class Emma
 				AND runners.class NOT LIKE '%-All'
 				$sinceClause
 				ORDER BY 
-				results.changed $orderDir, runners.dbid, results.Control
+				$order
 				LIMIT {$num}";
 
 		if ($result = mysqli_query($this->m_Conn, $q)) {
@@ -900,9 +902,20 @@ class Emma
 		return $ret;
 	}
 
-	function getRadioPassings($code, $lastUpdate, $maxNum)
+	function getRadioPassings($code, $lastUpdate, $maxNum, $sinceDbid = 0, $sinceControl = 0, $minBib = null, $maxBib = null)
 	{
 		$ret = array();
+		$code = (int)$code;
+		$maxNum = (int)$maxNum;
+		$lastUpdate = mysqli_real_escape_string($this->m_Conn, $lastUpdate);
+		$cursorClause = $lastUpdate === '' ? '' : "AND (results.changed, results.dbid, results.control) > ('$lastUpdate', " . (int)$sinceDbid . ", " . (int)$sinceControl . ")";
+		$orderDir = $lastUpdate !== '' ? 'ASC' : 'DESC';
+		$order = "results.changed $orderDir, results.dbid $orderDir, results.control $orderDir";
+		$bibClause = '';
+		if ($minBib !== null)
+			$bibClause .= ' AND runners.bib >= ' . (int)$minBib;
+		if ($maxBib !== null)
+			$bibClause .= ' AND runners.bib <= ' . (int)$maxBib;
 		if ($code == -2) // Left in forest
 			$q = "SELECT runners.Name, runners.bib, runners.class, runners.Club, runners.ecardchecked, runners.ecard1, runners.ecard2, runners.dbid,
 			results2.Time, results.Status, results.Changed, results.Control, splitcontrols.name AS pname 
@@ -912,28 +925,28 @@ class Emma
 			LEFT JOIN results AS results2 ON results.DbID=results2.DbID
 			WHERE results.TavId =" . $this->m_CompId . "  AND results2.TavId = results.TavId
 			AND runners.TavId = results.TavId AND (results.Status = 9 OR results.Status = 10) AND results.control = 1000 AND results2.Control = 100 AND runners.class NOT LIKE '%-All' 
-			ORDER BY runners.Club, results2.Time, runners.Name";
+			$bibClause ORDER BY runners.Club, results2.Time, runners.Name";
 		else {
 			$q = "SELECT runners.Name, runners.bib, runners.class, runners.Club, results.dbid, results.Time, results.Status, results.Changed, 
 			results.Control, splitcontrols.name as pname From results inner join runners on results.DbId = runners.DbId 
 			left join splitcontrols on (splitcontrols.code = results.Control and splitcontrols.tavid=" . $this->m_CompId . " 
 			AND runners.class = splitcontrols.classname) 
 			WHERE results.TavId =" . $this->m_CompId . " 
-			AND runners.TavId = results.TavId ";
+			AND runners.TavId = results.TavId $bibClause ";
 
 			if ($code == 1000) // Finish
 				$q .= "AND results.Time <> -1 AND results.Status <> -1 AND results.Status <> 9 AND results.Status <> 1
 				AND results.Status <> 10 AND results.control = 1000 
 				AND runners.class NOT LIKE '%-All'  
-				AND (results.changed > '" . $lastUpdate . "') ORDER BY results.changed desc limit " . $maxNum;
+				$cursorClause ORDER BY $order limit " . $maxNum;
 			elseif ($code == -1) // All radio controls (not including start and finish)
 				$q .= "AND results.Time <> -1  AND results.Status <> -1 AND results.Status <> 9 AND results.Status <> 10 AND splitcontrols.tavid is not null 
 				AND results.control < 100000 AND ABS(results.control)%1000 > 0  AND ABS(results.control)%1000 < 999 AND runners.class NOT LIKE '%-All' 
-				AND (results.changed > '" . $lastUpdate . "') ORDER BY results.changed desc limit " . $maxNum;
+				$cursorClause ORDER BY $order limit " . $maxNum;
 			else // Other controls
 				$q .= "AND results.Time <> -1  AND results.Status <> -1 AND results.Status <> 9 AND results.Status <> 10 AND splitcontrols.tavid is not null 
 				AND results.control < 100000 AND ABS(results.control)%1000 = " . $code . " AND runners.class NOT LIKE '%-All' 
-				AND (results.changed > '" . $lastUpdate . "') ORDER BY results.changed desc limit " . $maxNum;
+				$cursorClause ORDER BY $order limit " . $maxNum;
 		}
 
 		if ($result = mysqli_query($this->m_Conn, $q)) {
@@ -1716,36 +1729,6 @@ class Emma
 		if ($result = mysqli_query($this->m_Conn, $q)) {
 			while ($row = mysqli_fetch_array($result))
 				$ret[] = $row;
-			mysqli_free_result($result);
-		} else
-			die(mysqli_error($this->m_Conn));
-		return $ret;
-	}
-	function getClassesLastChanged()
-	{
-		$ret = array();
-		$q = "SELECT runners.class as class, MAX(results.changed) as lastchanged
-		FROM runners JOIN results ON runners.tavid = results.tavid AND runners.dbid = results.dbid
-		WHERE runners.tavid=" . $this->m_CompId . " GROUP BY runners.class ORDER BY class";
-
-		if ($result = mysqli_query($this->m_Conn, $q)) {
-			while ($row = mysqli_fetch_array($result))
-				$ret[] = $row;
-			mysqli_free_result($result);
-		} else
-			die(mysqli_error($this->m_Conn));
-		return $ret;
-	}
-	function getClassLastChanged($className)
-	{
-		$ret = "";
-		$q = "SELECT MAX(results.changed) as lastchanged
-		FROM runners JOIN results ON runners.tavid = results.tavid AND runners.dbid = results.dbid
-		WHERE runners.tavid=" . $this->m_CompId . " AND runners.class='" . mysqli_real_escape_string($this->m_Conn, $className) . "'";
-
-		if ($result = mysqli_query($this->m_Conn, $q)) {
-			$row = mysqli_fetch_row($result);
-			$ret = ($row ? $row[0] : "");
 			mysqli_free_result($result);
 		} else
 			die(mysqli_error($this->m_Conn));

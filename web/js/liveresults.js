@@ -34,7 +34,6 @@ var LiveResults;
       this.showTimesInSprint = false;
       this.showCourseResults = false;
       this.showTenthOfSecond = false;
-      this.lastchanged = 0;
       this.clubUpdateInterval = 20000;
       this.classUpdateInterval = 60000;
       this.inactiveTimeout = 30 * 60;
@@ -47,22 +46,33 @@ var LiveResults;
       this.startBeepActive = false;
       this.audioMute = true;
       this.classUpdateTimer = null;
-      this.passingsUpdateTimer = null;
-      this.radioPassingsUpdateTimer = null;
-      this.runnerListTimer = null;
       this.resUpdateTimeout = null;
       this.updatePredictedTimeTimer = null;
       this.updateStartRegistrationTimer = null;
-      this.lastClassListHash = "";
-      this.lastRunnerListHash = "";
-      this.lastPassingsSince = "";
-      this.lastPassingsSinceDbid = 0;
-      this.lastPassingsUpdateEtag = "";
+      this.resultsSource = null;
+      this.classListRequest = null;
+      this.classListController = null;
+      this.classListError = null;
+      this.classListFailures = 0;
+      this.classListNeedsRender = true;
+      this.classListFirst = false;
+      this.resultGeneration = 0;
+      this.resultController = null;
+      this.pendingNavigation = null;
+      this.resultView = null;
+      this.specialView = null;
+      this.resultError = null;
+      this.resultFailures = 0;
+      this.streams = {};
+      this.lastPassingsCursor = null;
+      this.lastPassingsInitialized = false;
+      this.radioSelection = null;
+      this.radioCursor = null;
+      this.resultRendered = false;
+      this.resultNeedsRender = false;
+      this.resultStructure = null;
       this.passingsQueue = [];
       this.isAnimatingPassings = false;
-      this.lastRadioPassingsUpdateHash = "";
-      this.lastClassHash = "";
-      this.lastClubHash = "";
       this.curClassName = null;
       this.curClubName = null;
       this.curSplitView = null;
@@ -148,8 +158,10 @@ var LiveResults;
       }
       LiveResults.Instance = this;
 
+      // Single-view pages select their explicit view during startup, so an existing hash must not override it.
       $(document).ready(function () {
-        _this.onload();
+        if (!_this.isSingleClass)
+          _this.onload();
       });
 
       $(window).on('hashchange', function () {
@@ -166,8 +178,7 @@ var LiveResults;
         if (hash.indexOf('club::') >= 0) {
           cl = decodeURIComponent(hash.substring(6));
           if (cl != _this.curClubName) {
-            var delay = (_this.Time4oServer ? 500 : 100);
-            setTimeout(function () { _this.viewClubResults(cl); }, delay);
+            _this.viewClubResults(cl);
           }
         }
         else if (hash.indexOf('splits::') >= 0 && hash.indexOf('::course::') >= 0) {
@@ -175,20 +186,18 @@ var LiveResults;
           cl = decodeURIComponent(hash.substring(8, coind));
           var co = hash.substring(coind + 10);
           if (_this.curSplitView == null || cl != _this.curSplitView[0] || co != _this.curSplitView[1])
-            LiveResults.Instance.viewSplitTimeResults(cl, co);
+            _this.viewSplitTimeResults(cl, co);
         }
         else if (hash.indexOf('relay::') >= 0) {
           cl = decodeURIComponent(hash.substring(7));
           if (cl != _this.curRelayView) {
-            var delay = (_this.Time4oServer ? 500 : 100);
-            setTimeout(function () { _this.viewRelayResults(cl); }, delay);
+            _this.viewRelayResults(cl);
           }
         }
         else {
           cl = decodeURIComponent(hash);
           if (cl != _this.curClassName) {
-            var delay = (_this.Time4oServer ? 500 : 100);
-            setTimeout(function () { _this.chooseClass(cl); }, delay);
+            _this.chooseClass(cl);
           }
         }
       }
@@ -207,117 +216,202 @@ var LiveResults;
 
     // Update list of runners
     AjaxViewer.prototype.updateRunnerList = function () {
-      var _this = this;
-      if (!this.updateAutomatically)
-        return;
-      var URLextra, headers;
-      if (this.Time4oServer) {
-        URLextra = "race/" + this.competitionId + "/entry";
-        headers = this.lastRunnerListHash ? { 'If-None-Match': this.lastRunnerListHash } : {};
-      }
-      else {
-        URLextra = "?comp=" + this.competitionId + "&method=getrunners&last_hash=" + this.lastRunnerListHash
-        headers = {};
-      }
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: headers,
-        dataType: "json",
-        success: function (data, status, resp) {
-          if (_this.Time4oServer || _this.EmmaServer) {
-            data = data || {};
-            if (resp.status == 200) {
-              var etag = _this._extractEtag(resp);
-              if (etag)
-                _this.lastRunnerListHash = etag;
-              data.status = "OK";
-            }
-            else if (resp.status == 304) {
-              data.status = "NOT MODIFIED";
-            }
-            data.lastchanged = false;
-            data.rt = _this.classUpdateInterval / 1000;
-          }
-          _this.handleUpdateRunnerListResponse(data);
-        },
-        error: function () {
-          _this.runnerListTimer = setTimeout(function () { _this.updateRunnerList(); }, _this.classUpdateInterval);
-        }
-      });
+      if (this.EmmaServer)
+        return Promise.resolve(null);
+      return this.pollStream("runners", this.classUpdateInterval, async signal => {
+        await this.ensureStreamClasses(signal);
+        return this.getResultsSource().getRunners({
+          signal, classes: this.activeClasses, timeZone: this.timeZone, intervalMs: this.classUpdateInterval
+        });
+      }, (result, retryRender) => {
+        if (result.changed || !this.runnerList || retryRender)
+          this.runnerList = result.data;
+      }, () => this.classUpdateInterval);
     };
 
 
-    AjaxViewer.prototype.handleUpdateRunnerListResponse = function (data) {
-      var _this = this;
-      if (data != null && data.status == "OK") {
-        if (this.Time4oServer)
-          data = this.Time4oEntryListToLiveres(data, this.activeClasses);
-        else
-          this.lastRunnerListHash = data.hash;
-        this.runnerList = data;
-      }
-      this.runnerListTimer = setTimeout(function () { _this.updateRunnerList(); }, this.classUpdateInterval);
-    }
+    AjaxViewer.prototype.stopStream = function (name) {
+      const state = this.streams[name];
+      if (!state)
+        return;
+      state.generation++;
+      clearTimeout(state.timer);
+      state.timer = null;
+      state.controller?.abort();
+      state.controller = null;
+      state.request = null;
+    };
 
+    AjaxViewer.prototype.ensureStreamClasses = async function (signal) {
+      if (!this.Time4oServer || this.activeClasses)
+        return;
+      if (this.classListRequest)
+        await this.classListRequest;
+      signal.throwIfAborted();
+      if (!this.activeClasses) {
+        const result = await this.getResultsSource().getClasses({ signal });
+        signal.throwIfAborted();
+        this.activeClasses = result.data.classes;
+      }
+    };
 
-    // Update the classlist
-    AjaxViewer.prototype.updateClassList = function (first = false) {
-      if (!this.updateAutomatically)
-        return
-      var _this = this;
-      this.inactiveTimer += this.classUpdateInterval / 1000;
-      var URLextra, headers;
-      if (this.Time4oServer) {
-        URLextra = "race/" + this.competitionId + "/raceClass";
-        headers = this.lastClassListHash ? { 'If-None-Match': this.lastClassListHash } : {};
-      }
-      else if (this.EmmaServer) {
-        URLextra = this.competitionId + "/classes";
-        headers = this.lastClassListHash ? { 'If-None-Match': this.lastClassListHash } : {};
-      }
-      else {
-        URLextra = "?comp=" + this.competitionId + "&method=getclasses&last_hash=" + this.lastClassListHash;
-        headers = {};
-      }
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: headers,
-        dataType: "json",
-        success: function (data, status, resp) {
-          if (_this.Time4oServer || _this.EmmaServer) {
-            data = data || {};
-            if (resp.status == 200) {
-              var etag = _this._extractEtag(resp);
-              if (etag)
-                _this.lastClassListHash = etag;
-              data.status = "OK";
-            }
-            else if (resp.status == 304) {
-              data.status = "NOT MODIFIED";
-            }
-            data.lastchanged = false;
-            data.rt = _this.classUpdateInterval / 1000;
-          }
-          _this.handleUpdateClassListResponse(data, first);
-        },
-        error: function () {
-          _this.classUpdateTimer = setTimeout(function () { _this.updateClassList(first); }, _this.classUpdateInterval);
+    AjaxViewer.prototype.pollStream = function (name, initialInterval, request, accept, minimumInterval = 0) {
+      if (!this.updateAutomatically || (name === "passings" && !this.autoUpdateLastPassings))
+        return Promise.resolve(null);
+      const state = this.streams[name] || (this.streams[name] = {
+        generation: 0, controller: null, request: null, timer: null, failures: 0,
+        interval: initialInterval, error: null, needsRender: false
+      });
+      state.resume = () => this.pollStream(name, state.interval, request, accept, minimumInterval);
+      if (state.request)
+        return state.request;
+      clearTimeout(state.timer);
+      state.timer = null;
+      const generation = state.generation;
+      const controller = new AbortController();
+      state.controller = controller;
+      let retryAfter = 0;
+      const current = () => state.generation === generation && !controller.signal.aborted;
+      state.request = Promise.resolve().then(() => request(controller.signal)).then(result => {
+        if (!current())
+          return null;
+        const retryRender = state.needsRender;
+        state.needsRender = true;
+        accept(result, retryRender);
+        state.needsRender = false;
+        const minimum = typeof minimumInterval === "function" ? minimumInterval() : minimumInterval;
+        state.interval = result.meta.pollAfterMs > 0 ?
+          Math.max(minimum, result.meta.pollAfterMs) : 0;
+        state.failures = 0;
+        state.error = null;
+        return result;
+      }).catch(error => {
+        if (!current())
+          return null;
+        state.error = error;
+        state.failures++;
+        retryAfter = error.retryAfterMs ?? 0;
+        console.error("Failed to load " + name + ":", error);
+        return null;
+      }).finally(() => {
+        if (!current())
+          return;
+        state.controller = null;
+        state.request = null;
+        const pollsHistorical = name === "runners" ||
+          (name === "radio" && this.radioSelection?.kind === "registration");
+        if (this.updateAutomatically && (name !== "passings" || this.autoUpdateLastPassings) &&
+            (pollsHistorical || this.isCompToday()) && state.interval > 0) {
+          const delay = Math.min(state.interval * 2 ** Math.max(0, state.failures - 1),
+            Math.max(state.interval, 60000));
+          const schedule = remaining => {
+            const wait = Math.min(remaining, 2147483647);
+            state.timer = setTimeout(() => {
+              if (state.generation !== generation)
+                return;
+              if (remaining > wait)
+                schedule(remaining - wait);
+              else {
+                state.timer = null;
+                this.pollStream(name, state.interval, request, accept, minimumInterval);
+              }
+            }, wait);
+          };
+          schedule(Math.max(delay, retryAfter));
         }
       });
+      return state.request;
+    };
+    // Update the classlist
+    AjaxViewer.prototype.getResultsSource = function () {
+      if (!this.resultsSource)
+        this.resultsSource = LiveResults.createSource({
+          provider: this.Time4oServer ? "time4o" : this.EmmaServer ? "emma" : "liveres",
+          baseUrl: this.apiURL, competitionId: this.competitionId, language: this.language,
+          radioBaseUrl: this.radioURL,
+          splitBaseUrl: this.splitApiURL, splitCompetitionId: this.LiveResID,
+          pollAfterMs: this.classUpdateInterval,
+          normalizeTime4oClasses: this.Time4oClassesToLiveres?.bind(this),
+          normalizeTime4oRunners: this.Time4oEntryListToLiveres?.bind(this),
+          normalizeEmmaPassings: payload => ({ ...payload, status: "OK",
+            passings: payload.passings.map(passing => ({ ...passing, status: 0, runnerName: passing.name,
+              passtime: this.formatTime(passing.wallClock, 0, false, true, true, true),
+              time: this.formatTime(passing.time, 0, this.showTenthOfSecond, true, false) })) }),
+          normalizeTime4oResults: this.Time4oResultsToLiveres?.bind(this),
+          normalizeTime4oRelay: this.Time4oRelayResultsToLiveres?.bind(this),
+          normalizeTime4oClub: this.Time4oClubResultsToLiveres?.bind(this)
+        });
+      return this.resultsSource;
+    };
+
+
+    AjaxViewer.prototype.updateClassList = function (first = false) {
+      clearTimeout(this.classUpdateTimer);
+      this.classUpdateTimer = null;
+      if (!this.updateAutomatically)
+        return Promise.resolve(null);
+      this.classListFirst = first || this.classListFirst;
+      if (this.classListRequest)
+        return this.classListRequest;
+      this.inactiveTimer += this.classUpdateInterval / 1000;
+      const controller = new AbortController();
+      this.classListController = controller;
+      let retryAfterMs = 0;
+      this.classListRequest = Promise.resolve()
+        .then(() => this.getResultsSource().getClasses({ signal: controller.signal }))
+        .then(result => {
+          if (this.classListController !== controller || controller.signal.aborted)
+            return null;
+          this.classUpdateInterval = result.meta.pollAfterMs;
+          this.classListError = null;
+          this.classListFailures = 0;
+          if (result.changed)
+            this.classListNeedsRender = true;
+          if (this.classListNeedsRender || this.classListFirst) {
+            this.handleUpdateClassListResponse(result.data, this.classListFirst);
+            this.classListNeedsRender = false;
+            this.classListFirst = false;
+          }
+          return result;
+        })
+        .catch(error => {
+          if (this.classListController !== controller || controller.signal.aborted)
+            return null;
+          this.classListError = error;
+          this.classListFailures++;
+          retryAfterMs = error.retryAfterMs ?? 0;
+          console.error("Failed to load competition classes:", error);
+          return null;
+        })
+        .finally(() => {
+          if (this.classListController !== controller)
+            return;
+          this.classListController = null;
+          this.classListRequest = null;
+          if (this.updateAutomatically && this.isCompToday() && this.classUpdateInterval > 0) {
+            const delay = Math.min(this.classUpdateInterval * 2 ** Math.max(0, this.classListFailures - 1),
+              Math.max(this.classUpdateInterval, 60000));
+            // Browser timers overflow above their signed 32-bit delay limit.
+            const schedule = remaining => {
+              const wait = Math.min(remaining, 2147483647);
+              this.classUpdateTimer = setTimeout(() => {
+                if (remaining > wait)
+                  schedule(remaining - wait);
+                else
+                  this.updateClassList();
+              }, wait);
+            };
+            schedule(Math.max(delay, retryAfterMs));
+          }
+        });
+      return this.classListRequest;
     };
 
 
     AjaxViewer.prototype.handleUpdateClassListResponse = function (data, first) {
-      var _this = this;
-      if (data.rt > 0)
-        this.classUpdateInterval = data.rt * 1000;
       if (data != null && data.status == "OK") {
-        if (this.Time4oServer) {
-          data = this.Time4oClassesToLiveres(data);
+        if (this.Time4oServer)
           this.activeClasses = data.classes;
-        }
-        else if (!this.EmmaServer)
-          this.lastClassListHash = data.hash;
         this.courseNames = data.courses;
         if (data.infotext)
           $('#divInfoText').html(data.infotext);
@@ -348,8 +442,8 @@ var LiveResults;
           const sprintFiRe = this.Time4oServer ? /\bFinale$/ : /\|\s*Finale/;
 
           for (var i = 0; i < nClass; i++) {
-            var className = this.EmmaServer ? classes[i] : classes[i].className;
-            var classNameNext = (i == nClass - 1 ? "" : (this.EmmaServer ? classes[i + 1] : classes[i + 1].className));
+            var className = classes[i].className;
+            var classNameNext = (i == nClass - 1 ? "" : classes[i + 1].className);
             this.courses[className] = (classes[i].courses != undefined ? classes[i].courses : []);
             var relay = relayNext;
             var sprint = sprintNext;
@@ -483,8 +577,6 @@ var LiveResults;
           }
         }
       }
-      if (_this.isCompToday())
-        this.classUpdateTimer = setTimeout(function () { _this.updateClassList(); }, _this.classUpdateInterval);
     };
 
 
@@ -1518,7 +1610,7 @@ var LiveResults;
       }
 
       // Stop requesting updates if class not active
-      if (!curClassActive && !this.EmmaServer && this.curClassName != null && !this.noSplits) {
+      if (!this.resultView && !curClassActive && !this.EmmaServer && this.curClassName != null && !this.noSplits) {
         clearTimeout(this.resUpdateTimeout);
         $('#liveIndicator').html('');
       }
@@ -1557,133 +1649,48 @@ var LiveResults;
       this.currentTable.columns.adjust();
     };
 
-    // Keep ETags exactly as returned by the server, including weak tags: W/"..."
-    AjaxViewer.prototype._normalizeEtag = function (etag) {
-      if (etag == null)
-        return "";
-      return String(etag).trim();
-    };
-
-    AjaxViewer.prototype._extractEtag = function (resp) {
-      if (!resp)
-        return "";
-      var etag = resp.getResponseHeader("etag");
-      return this._normalizeEtag(etag);
-    };
-
-    AjaxViewer.prototype._ifNoneMatchHeader = function (etag) {
-      var normalized = this._normalizeEtag(etag);
-      return normalized ? { 'If-None-Match': normalized } : {};
-    };
-
-
     //Request data for the last-passings div
     AjaxViewer.prototype.updateLastPassings = function () {
-      var _this = this;
-      var URLextra = "";
-      if (this.updateAutomatically && this.autoUpdateLastPassings && !this.Time4oServer) {
-        var reqHeaders = {};
-        if (this.EmmaServer) {
-          URLextra = this.competitionId + "/passings";
-          reqHeaders = this._ifNoneMatchHeader(this.lastPassingsUpdateEtag);
-        }
-        else {
-          URLextra = "?comp=" + this.competitionId + "&method=getlastpassings&lang=" + this.language;
-          URLextra += "&since=" + encodeURIComponent(this.lastPassingsSince) + "&since_dbid=" + this.lastPassingsSinceDbid;
-        }
-        $.ajax({
-          url: this.apiURL + URLextra,
-          headers: reqHeaders,
-          data: {},
-          dataType: "json",
-          success: function (data, status, resp) { _this.handleUpdateLastPassings(data, status, resp); },
-          error: function () {
-            _this.passingsUpdateTimer = setTimeout(function () { _this.updateLastPassings(); }, _this.updateInterval);
-          }
-        });
-      }
+      if (this.Time4oServer)
+        return Promise.resolve(null);
+      return this.pollStream("passings", this.updateInterval, signal =>
+        this.getResultsSource().getLastPassings({
+          signal, cursor: this.EmmaServer ? null : this.lastPassingsCursor,
+          intervalMs: this.streams.passings?.interval ?? this.updateInterval
+        }), (result, retryRender) => this.handleUpdateLastPassings(result, retryRender), this.EmmaServer ? 10000 : 0);
     };
 
 
     //Handle response for updating the last passings
-    AjaxViewer.prototype.handleUpdateLastPassings = function (data, status, resp) {
-      var _this = this;
-      if (this.EmmaServer) {
-        data = data || {};
-        if (resp && resp.status == 200) {
-          var etag = _this._extractEtag(resp);
-          if (etag)
-            _this.lastPassingsUpdateEtag = etag;
-          data.status = "OK";
-        }
-        else if (resp && resp.status == 304) {
-          data.status = "NOT MODIFIED";
-        }
-        data.rt = _this.updateInterval / 1000;
+    AjaxViewer.prototype.handleUpdateLastPassings = function (result, retryRender = false) {
+      if (!result.changed && this.lastPassingsInitialized &&
+        (result.delivery === "delta" || !retryRender)) {
+        if (this.passingsQueue.length && !this.isAnimatingPassings)
+          this._processPassingsQueue();
+        return;
       }
-      if (data.rt > 0) {
-        var nextInterval = data.rt * 1000;
-        this.updateInterval = (this.EmmaServer ? Math.max(10000, nextInterval) : nextInterval);
+      if (result.delivery === "snapshot") {
+        const container = $("#" + this.lastPassingsDiv);
+        container.html("<div class='passings-inner'></div>");
+        const inner = container.find(".passings-inner")[0];
+        result.data.passings.slice(0, 3).forEach(passing =>
+          inner.insertAdjacentHTML("beforeend", this._buildPassingLineHtml(passing)));
+        this.lastPassingsCursor = result.cursor;
+        this.lastPassingsInitialized = true;
+      } else {
+        this.passingsQueue.push(...result.data.passings);
+        this.lastPassingsCursor = result.cursor;
+        if (!this.isAnimatingPassings)
+          this._processPassingsQueue();
       }
-      if (data != null && data.status == "OK" && data.passings != null) {
-        if (this.EmmaServer) {
-          var emmaContainer = $("#" + _this.lastPassingsDiv);
-          if (!emmaContainer.find(".passings-inner").length)
-            emmaContainer.html("<div class='passings-inner'></div>");
-          var emmaInner = emmaContainer.find(".passings-inner")[0];
-          emmaInner.innerHTML = "";
-          $.each(data.passings, function (key, value) {
-            if (key < 3)
-              emmaInner.insertAdjacentHTML("beforeend", _this._buildPassingLineHtml(value));
-          });
-        } else if (data.since !== undefined) {
-          var isInitial = (_this.lastPassingsSince === "");
-          _this.lastPassingsSince = data.since;
-          _this.lastPassingsSinceDbid = data.since_dbid || 0;
-          if (isInitial) {
-            // Static display for initial load (passings arrive in DESC order)
-            var container = $("#" + _this.lastPassingsDiv);
-            container.html("<div class='passings-inner'></div>");
-            var inner = container.find(".passings-inner")[0];
-            $.each(data.passings, function (key, value) {
-              if (key < 3)
-                inner.insertAdjacentHTML("beforeend", _this._buildPassingLineHtml(value));
-            });
-          } else {
-            // Queue delta passings (arrive in ASC order = oldest first) for animation
-            $.each(data.passings, function (key, value) {
-              _this.passingsQueue.push(value);
-            });
-            // Drop oldest items when backlog exceeds limit so the UI stays current
-            if (_this.passingsQueue.length > 20)
-              _this.passingsQueue.splice(0, _this.passingsQueue.length - 20);
-            if (!_this.isAnimatingPassings)
-              _this._processPassingsQueue();
-          }
-        } else if (data.hash !== _this.lastPassingsUpdateEtag) {
-          // Fallback for servers without 'since' support (e.g. EmmaServer): static refresh on hash change
-          _this.lastPassingsUpdateEtag = data.hash;
-          var container = $("#" + _this.lastPassingsDiv);
-          if (!container.find(".passings-inner").length)
-            container.html("<div class='passings-inner'></div>");
-          var inner = container.find(".passings-inner")[0];
-          inner.innerHTML = "";
-          $.each(data.passings, function (key, value) {
-            if (key < 3)
-              inner.insertAdjacentHTML("beforeend", _this._buildPassingLineHtml(value));
-          });
-        }
-      }
-      if (_this.isCompToday())
-        this.passingsUpdateTimer = setTimeout(function () { _this.updateLastPassings(); }, _this.updateInterval);
     };
 
 
     AjaxViewer.prototype._buildPassingLineHtml = function (value) {
-      var status = this.EmmaServer ? 0 : value["status"];
-      var runnerName = this.EmmaServer ? value.name : value.runnerName;
-      var passtime = this.EmmaServer ? this.formatTime(value["wallClock"], 0, false, true, true, true) : value.passtime;
-      var time = this.EmmaServer ? this.formatTime(value["time"], status, this.showTenthOfSecond, true, false) : value.time;
+      var status = value["status"];
+      var runnerName = value.runnerName;
+      var passtime = value.passtime;
+      var time = value.time;
       if (runnerName.length > this.maxNameLength)
         runnerName = this.nameShort(runnerName);
       var code = value["control"];
@@ -1711,12 +1718,11 @@ var LiveResults;
         _this.isAnimatingPassings = false;
         return;
       }
-      _this.isAnimatingPassings = true;
       // Speed up animation to drain the backlog: normal <4 items, faster <10, fast >=10
       var qLen = _this.passingsQueue.length;
       var animMs = qLen >= 10 ? 80 : qLen >= 4 ? 150 : 400;
       var totalMs = animMs + 100;
-      var passing = _this.passingsQueue.shift();
+      var passing = _this.passingsQueue[0];
       var inner = document.querySelector("#" + _this.lastPassingsDiv + " .passings-inner");
       if (!inner) {
         // Ensure the inner wrapper exists if the container was empty on first delta
@@ -1728,6 +1734,8 @@ var LiveResults;
       inner.style.transition = "none";
       inner.style.transform = "translateY(-1.4em)";
       inner.insertAdjacentHTML("afterbegin", _this._buildPassingLineHtml(passing));
+      _this.passingsQueue.shift();
+      _this.isAnimatingPassings = true;
       requestAnimationFrame(function () {
         requestAnimationFrame(function () {
           inner.style.transition = "transform " + (animMs / 1000).toFixed(2) + "s ease";
@@ -1741,6 +1749,7 @@ var LiveResults;
           inner.removeChild(lines[i]);
         inner.style.transition = "none";
         inner.style.transform = "";
+        _this.isAnimatingPassings = false;
         _this._processPassingsQueue();
       }, totalMs);
     };
@@ -1834,182 +1843,13 @@ var LiveResults;
     };
 
 
-    // Check for updates in class
-    AjaxViewer.prototype.checkForChanges = function () {
-      var _this = this;
-      if (this.inactiveTimer > this.inactiveTimeout) {
-        alert('For lenge inaktiv. Trykk OK for å oppdatere.')
-        this.inactiveTimer = 0;
-      }
-      if (this.updateAutomatically) {
-        if (this.currentTable != null) {
-          var preTime = new Date().getTime();
-          var reqData = "comp=" + this.competitionId + "&method=getclasseslastchanged&last_hash=" + this.lastClassHash;
-          $.ajax({
-            url: this.apiURL,
-            headers: "",
-            data: reqData,
-            dataType: "json",
-            success: function (data, status, resp) {
-              var expTime = false;
-              try {
-                var postTime = new Date().getTime();
-                var varTime = Math.max(1000, postTime - preTime); // Uncertainty in server time. Add 1000 to account for seconds resultion
-                var reqTime = resp.getResponseHeader("date");
-                if (reqTime) {
-                  var newTimeDiff = postTime - (new Date(reqTime).getTime() + 500);
-                  if (Math.abs(newTimeDiff - _this.serverTimeDiff) > varTime)
-                    _this.serverTimeDiff = 0.9 * _this.serverTimeDiff + 0.1 * newTimeDiff;
-                }
-                expTime = new Date(resp.getResponseHeader("expires")).getTime();
-              }
-              catch { }
-              _this.handleUpdateChanges(data, expTime);
-            },
-            error: function () {
-              _this.resUpdateTimeout = setTimeout(function () { _this.checkForChanges(); }, _this.updateInterval);
-            }
-          });
-        }
-      }
-    };
-
-
-    //handle response from class-change-update
-    AjaxViewer.prototype.handleUpdateChanges = function (data, expTime) {
-      if (this.curClassName == null)
-        return;
-      var _this = this;
-      try {
-        if (data.rt > 0)
-          this.updateInterval = data.rt * 1000;
-        $('#updateinterval').html(this.updateInterval / 1000);
-        if (expTime) {
-          var lastUpdate = new Date();
-          lastUpdate.setTime(expTime - this.updateInterval + 1000);
-          $('#lastupdate').html(new Date(lastUpdate).toLocaleTimeString());
-        }
-        if (data.active && !$('#liveIndicator').find('span').hasClass('liveClient'))
-          $('#liveIndicator').html('<span class="liveClient" id="liveIndicator">◉</span>');
-        if (!data.active && !$('#liveIndicator').find('span').hasClass('notLiveClient'))
-          $('#liveIndicator').html('<span class="notLiveClient" id="liveIndicator">◉</span>');
-        if (data.status == "OK") {
-          var index = -1;
-          if (Array.isArray(data.lastchanged)) {
-            index = data.lastchanged.findIndex(function (item) {
-              return item.class === _this.curClassName;
-            });
-          }
-          if (!this.EmmaServer)
-            this.lastClassHash = data.hash;
-          if (index >= 0 && data.lastchanged[index].lastchanged > this.lastchanged) {
-            this.checkForClassUpdate();
-            return;
-          }
-        }
-      }
-      catch { }
-      if (this.isCompToday())
-        this.resUpdateTimeout = setTimeout(function () { _this.checkForChanges(); }, this.updateInterval);
-    };
-
-
-    //Check for updating of class results 
-    AjaxViewer.prototype.checkForClassUpdate = function () {
-      if (!this.updateAutomatically)
-        return;
-      var _this = this;
-      if (this.inactiveTimer > this.inactiveTimeout) {
-        alert('For lenge inaktiv. Trykk OK for å oppdatere.')
-        this.inactiveTimer = 0;
-      }
-
-      if (this.currentTable != null) {
-        var preTime = new Date().getTime();
-        var URLextra, headers;
-        if (this.Time4oServer) {
-          URLextra = "race/" + this.competitionId + "/entry?raceClassId=" +
-            this.activeClasses?.find(c => c.className === this.curClassName).id;
-          headers = this.lastClassHash ? { 'If-None-Match': this.lastClassHash } : {};
-        }
-        else if (this.EmmaServer) {
-          URLextra = this.competitionId + "/classresults?class=" + encodeURIComponent(this.curClassName);
-          headers = this._ifNoneMatchHeader(this.lastClassHash);
-        }
-        else {
-          URLextra = "?comp=" + this.competitionId + "&method=getclassresults&unformattedTimes=true&class="
-            + encodeURIComponent(this.curClassName) + "&nosplits=" + this.noSplits +
-            "&last_hash=" + this.lastClassHash + (this.isMultiDayEvent ? "&includetotal=true" : "")
-          headers = {};
-        }
-        $.ajax({
-          url: this.apiURL + URLextra,
-          headers: headers,
-          dataType: "json",
-          success: function (data, status, resp) {
-            var expTime = false;
-            try {
-              var postTime = new Date().getTime();
-              var varTime = Math.max(1000, postTime - preTime); // Uncertainty in server time. Add 1000 to account for seconds resultion
-              var reqTime = resp.getResponseHeader("date");
-              if (reqTime) {
-                var newTimeDiff = postTime - (new Date(reqTime).getTime() + 500);
-                if (!_this.Time4oServer && Math.abs(newTimeDiff - _this.serverTimeDiff) > varTime)
-                  _this.serverTimeDiff = 0.9 * _this.serverTimeDiff + 0.1 * newTimeDiff;
-              }
-              if (_this.Time4oServer) {
-                expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.updateInterval;
-                data = data || {};
-                if (resp.status == 200) {
-                  _this.lastClassHash = resp.getResponseHeader("etag").slice(1, -1);
-                  data.status = "OK";
-                  data.type = "classresults";
-                }
-                else if (resp.status == 304) {
-                  data.status = "NOT MODIFIED";
-                };
-                data.lastchanged = false;
-                data.rt = _this.updateInterval / 1000;
-              }
-              else if (_this.EmmaServer) {
-                expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.updateInterval;
-                data = data || {};
-                if (resp.status == 200) {
-                  var etag = _this._extractEtag(resp);
-                  if (etag)
-                    _this.lastClassHash = etag;
-                  data.status = "OK";
-                  if (data.splitcontrols == undefined && data.splitControls != undefined)
-                    data.splitcontrols = data.splitControls;
-                }
-                else if (resp.status == 304) {
-                  data.status = "NOT MODIFIED";
-                }
-                data.lastchanged = false;
-                data.rt = _this.updateInterval / 1000;
-              }
-              else
-                expTime = new Date(resp.getResponseHeader("expires")).getTime();
-            }
-
-            catch { }
-            _this.handleUpdateClassResults(data, expTime);
-          },
-          error: function () {
-            _this.resUpdateTimeout = setTimeout(function () { _this.checkForClassUpdate(); }, _this.updateInterval);
-          }
-        });
-      }
-    };
-
-
     //handle response from class-results-update
     AjaxViewer.prototype.handleUpdateClassResults = function (newData, expTime) {
       var _this = this;
       if (this.curClassName == null)
         return;
       try {
-        if (newData.rt > 0)
+        if (!this.resultView && newData.rt > 0)
           this.updateInterval = newData.rt * 1000;
         $('#updateinterval').html(this.updateInterval / 1000);
         if (expTime) {
@@ -2027,7 +1867,7 @@ var LiveResults;
         }
         var table = this.currentTable;
         if (newData.status == "OK") {
-          if (this.Time4oServer) {
+          if (this.Time4oServer && !this.resultView) {
             const classInfo = this.activeClasses?.find(c => c.className === this.curClassName) ?? null;
             if (classInfo == null)
               return;
@@ -2040,7 +1880,11 @@ var LiveResults;
           clearTimeout(this.updatePredictedTimeTimer);
           if (this.animating) // Wait until animation is completed
           {
-            setTimeout(function () { _this.handleUpdateClassResults(newData, expTime); }, 100);
+            const generation = this.resultGeneration;
+            setTimeout(function () {
+              if (generation === _this.resultGeneration)
+                _this.handleUpdateClassResults(newData, expTime);
+            }, 100);
             return;
           }
           if (table != null && newData.results != null && newData.results.length > 0) {
@@ -2093,102 +1937,26 @@ var LiveResults;
             var newResults = table.data().toArray();
             this.animateTable(oldResults, newResults, this.animTime);
 
-            if (!newData.lastchanged && !this.Time4oServer && !this.EmmaServer)
-              this.lastClassHash = newData.hash;
-
-            setTimeout(function () { _this.startPredictedTimeTimer(); }, this.animTime + 200);
+            const generation = this.resultGeneration;
+            setTimeout(function () {
+              if (generation === _this.resultGeneration)
+                _this.startPredictedTimeTimer();
+            }, this.animTime + 200);
           }
         }
       }
-      catch { }
-      if (this.isCompToday()) {
-        if (newData?.lastchanged) {
-          this.lastchanged = newData.lastchanged;
-          this.resUpdateTimeout = setTimeout(function () { _this.checkForChanges(); }, this.updateInterval);
-        }
-        else
-          this.resUpdateTimeout = setTimeout(function () { _this.checkForClassUpdate(); }, this.updateInterval);
+      catch (error) {
+        if (this.resultView)
+          throw error;
       }
-    };
-
-
-    //Check for update in clubresults
-    AjaxViewer.prototype.checkForClubUpdate = function () {
-      var _this = this;
-      if (this.inactiveTimer >= this.inactiveTimeout) {
-        alert('For lenge inaktiv. Trykk OK for å oppdatere.')
-        this.inactiveTimer = 0;
-      }
-      if (!this.updateAutomatically || this.currentTable == null)
-        return;
-
-      var URLextra, headers;
-      if (this.Time4oServer) {
-        URLextra = "race/" + this.competitionId + "/entry?organisationId=" + this.curClubName;
-        headers = this.lastClubHash ? { 'If-None-Match': this.lastClubHash } : {};
-      }
-      else if (this.EmmaServer) {
-        URLextra = this.competitionId + "/clubresults?club=" + encodeURIComponent(this.curClubName);
-        headers = this._ifNoneMatchHeader(this.lastClubHash);
-      }
-      else {
-        URLextra = "?comp=" + this.competitionId + "&method=getclubresults&unformattedTimes=true&club="
-          + encodeURIComponent(this.curClubName) + "&last_hash=" + this.lastClubHash
-          + (this.isMultiDayEvent ? "&includetotal=true" : "");
-        headers = {};
-      }
-
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: headers,
-        dataTable: "json",
-        success: function (data, status, resp) {
-          var expTime = new Date();
-          if (_this.Time4oServer) {
-            expTime.setTime(new Date(resp.getResponseHeader("date")).getTime() + _this.clubUpdateInterval);
-            data = data || {};
-            if (resp.status == 200) {
-              _this.lastClubHash = resp.getResponseHeader("etag").slice(1, -1);
-              data.status = "OK";
-            }
-            else if (resp.status == 304) {
-              data.status = "NOT MODIFIED";
-            };
-            data.lastchanged = false;
-            data.rt = _this.clubUpdateInterval / 1000;
-          }
-          else if (_this.EmmaServer) {
-            expTime.setTime(new Date(resp.getResponseHeader("date")).getTime() + _this.clubUpdateInterval);
-            data = data || {};
-            if (resp.status == 200) {
-              var etag = _this._extractEtag(resp);
-              if (etag)
-                _this.lastClubHash = etag;
-              data.status = "OK";
-            }
-            else if (resp.status == 304) {
-              data.status = "NOT MODIFIED";
-            }
-            data.lastchanged = false;
-            data.rt = _this.clubUpdateInterval / 1000;
-          }
-          else
-            expTime.setTime(new Date(resp.getResponseHeader("expires")).getTime());
-          _this.handleUpdateClubResults(data, expTime);
-        },
-        error: function () {
-          _this.resUpdateTimeout = setTimeout(function () { _this.checkForClubUpdate(); }, _this.clubUpdateInterval);
-        }
-      });
     };
 
 
     //handle the response on club-results update
     AjaxViewer.prototype.handleUpdateClubResults = function (data, expTime) {
-      var _this = this;
       if (this.curClubName == null)
         return;
-      if (data.rt > 0)
+      if (!this.resultView && data.rt > 0)
         this.clubUpdateInterval = data.rt * 1000;
       $('#updateinterval').html(this.clubUpdateInterval / 1000);
       if (expTime) {
@@ -2198,7 +1966,7 @@ var LiveResults;
       }
       var table = this.currentTable;
       if (data.status == "OK" && this.currentTable != null) {
-        if (this.Time4oServer)
+        if (this.Time4oServer && !this.resultView)
           data = this.Time4oClubResultsToLiveres(data, this.activeClasses);
         clearTimeout(this.updatePredictedTimeTimer);
         var numberOfRunners = data.results.length;
@@ -2237,11 +2005,6 @@ var LiveResults;
         clubScrollBody.scrollTop(posTop);
         window.scrollTo(scrollX, scrollY);
         this.animateTable(oldData, data.results, this.animTime, false, true);
-        if (!this.Time4oServer && !this.EmmaServer)
-          this.lastClubHash = data.hash;
-      }
-      if (this.isCompToday()) {
-        this.resUpdateTimeout = setTimeout(function () { _this.checkForClubUpdate(); }, this.clubUpdateInterval);
       }
     };
 
@@ -2267,11 +2030,256 @@ var LiveResults;
       return -1;
     };
 
+    AjaxViewer.prototype.stopResultView = function () {
+      this.resultGeneration++;
+      this.pendingNavigation = null;
+      this.specialView = null;
+      clearTimeout(this.resUpdateTimeout);
+      this.resUpdateTimeout = null;
+      this.resultController?.abort();
+      this.resultController = null;
+    };
+
+    AjaxViewer.prototype.scheduleResultView = function (generation, delay, callback) {
+      const wait = Math.min(delay, 2147483647);
+      this.resUpdateTimeout = setTimeout(() => {
+        this.resUpdateTimeout = null;
+        if (generation !== this.resultGeneration)
+          return;
+        if (delay > wait)
+          this.scheduleResultView(generation, delay - wait, callback);
+        else
+          callback();
+      }, wait);
+    };
+
+    AjaxViewer.prototype.resourceText = function (key, fallback) {
+      const value = this.resources?.[key];
+      return typeof value === "string" && value ? value : fallback;
+    };
+
+    AjaxViewer.prototype.showResultMetadata = function (result, view) {
+      const interval = view.kind === "club" ? this.clubUpdateInterval : this.updateInterval;
+      $('#updateinterval').html(interval / 1000).removeAttr('title');
+      if (result.meta.receivedAt != null)
+        $('#lastupdate').html(new Date(result.meta.receivedAt).toLocaleTimeString());
+      if (view.kind !== "club" && !this.Time4oServer && !this.EmmaServer && result.data.active !== undefined) {
+        const indicator = result.data.active ? 'liveClient' : 'notLiveClient';
+        $('#liveIndicator').html('<span class="' + indicator + '" id="liveIndicator">◉</span>');
+      }
+    };
+
+    AjaxViewer.prototype.loadResultView = async function (initial = false) {
+      const view = this.resultView;
+      if (!view || this.resultController || (!initial && !this.updateAutomatically))
+        return;
+      const generation = this.resultGeneration;
+      const controller = new AbortController();
+      this.resultController = controller;
+      clearTimeout(this.resUpdateTimeout);
+      this.resUpdateTimeout = null;
+      let retryAfter = 0;
+      // Aborting alone is not enough: a response may already be in flight when the selection changes.
+      const current = () => generation === this.resultGeneration && !controller.signal.aborted;
+      try {
+        if (!initial && this.inactiveTimer > this.inactiveTimeout) {
+          alert('For lenge inaktiv. Trykk OK for å oppdatere.');
+          this.inactiveTimer = 0;
+        }
+        const source = this.getResultsSource();
+        if (this.Time4oServer && view.kind !== "course" && !this.activeClasses) {
+          const pending = this.classListRequest;
+          if (pending)
+            await pending;
+          if (!current())
+            return;
+          if (!this.activeClasses) {
+            const classes = await source.getClasses({ signal: controller.signal });
+            if (!current())
+              return;
+            this.activeClasses = classes.data.classes;
+          }
+        }
+        const interval = view.kind === "club" ? this.clubUpdateInterval : this.updateInterval;
+        let id = view.id;
+        if (this.Time4oServer && view.kind === "class") {
+          const info = this.activeClasses.find(item => item.className === id);
+          if (!info)
+            throw new Error("Time4o class metadata is unavailable for " + id);
+          id = info.id;
+        }
+        const options = { classes: this.activeClasses, timeZone: this.timeZone,
+          includeTotal: this.isMultiDayEvent, noSplits: this.noSplits,
+          signal: controller.signal, intervalMs: interval };
+        const requestStarted = Date.now();
+        const result = view.kind === "course" ?
+          await source.getCourseResults({ ...options, courseId: id }) :
+          view.kind === "class" ? await source.getClassResults({ ...options, classId: id }) :
+            await source.getClubResults({ ...options, clubId: id });
+        if (!current())
+          return;
+        if (view.kind !== "club")
+          this.updateInterval = result.meta.pollAfterMs;
+        else
+          this.clubUpdateInterval = result.meta.pollAfterMs;
+        if (result.meta.serverDate != null && result.meta.receivedAt != null) {
+          // Preserve the legacy clock correction: a full correction on the first load of a view
+          // (all providers) and smoothed corrections on later LiveRes/Emma updates.
+          const uncertainty = Math.max(1000, result.meta.receivedAt - requestStarted);
+          const timeDiff = result.meta.receivedAt - (result.meta.serverDate + 500);
+          if (!this.resultRendered) {
+            if (Math.abs(timeDiff - this.serverTimeDiff) > 1.5 * uncertainty)
+              this.serverTimeDiff = timeDiff;
+          } else if (!this.Time4oServer && Math.abs(timeDiff - this.serverTimeDiff) > uncertainty)
+            this.serverTimeDiff = 0.9 * this.serverTimeDiff + 0.1 * timeDiff;
+        }
+        if (result.changed || !this.resultRendered || this.resultNeedsRender) {
+          while (this.animating && current()) {
+            await new Promise(resolve => {
+              const finish = () => {
+                clearTimeout(this.resUpdateTimeout);
+                this.resUpdateTimeout = null;
+                controller.signal.removeEventListener("abort", finish);
+                resolve();
+              };
+              this.resUpdateTimeout = setTimeout(finish, 100);
+              controller.signal.addEventListener("abort", finish, { once: true });
+            });
+          }
+          if (!current())
+            return;
+          const data = result.data;
+          if (view.kind !== "club") {
+            data.className = data.className || (view.kind === "course" ? "course::" + view.id : view.id);
+            if (data.updatedSplits?.some(value => value))
+              this.updateSplitPlaces(data, data.updatedSplits);
+          }
+          const first = data.results[0] || {};
+          const structure = JSON.stringify(view.kind !== "club" ?
+            [data.className, data.splitcontrols, !!data.results.length, first.bib != null && first.bib != 0,
+              first.class != null, data.results.some(row => row.status == 13), data.distance, data.infotext] :
+            [data.numSplits || 0, data.results.some(row => row?.pace > 0), data.clubName]);
+          const rebuild = !this.resultRendered || structure !== this.resultStructure;
+          this.resultNeedsRender = true;
+          if (rebuild) {
+            const oldTable = this.currentTable;
+            let order, visibility, names, left, top;
+            if (oldTable) {
+              order = oldTable.order();
+              visibility = oldTable.columns().visible().toArray();
+              names = oldTable.settings()[0].aoColumns.map(column => column.sName);
+              const scroll = $(oldTable.table().container()).find('.dt-scroll-body');
+              left = scroll.scrollLeft();
+              top = scroll.scrollTop();
+              oldTable.destroy();
+              this.currentTable = null;
+            }
+            else if (view.kind !== "club" && this.resultRendered && data.results.length)
+              $('#' + this.resultsDiv).html('');
+            if (view.kind !== "club")
+              this.updateClassResults(data, false);
+            else
+              this.updateClubResults(data, false);
+            if (oldTable && this.currentTable) {
+              const table = this.currentTable;
+              const newNames = table.settings()[0].aoColumns.map(column => column.sName);
+              newNames.forEach((name, index) => {
+                const oldIndex = name ? names.indexOf(name) : -1;
+                if (oldIndex >= 0)
+                  table.column(index).visible(visibility[oldIndex]);
+              });
+              const validOrder = order.map(item => [names[item[0]] ? newNames.indexOf(names[item[0]]) : -1, item[1]])
+                .filter(item => item[0] >= 0);
+              if (validOrder.length)
+                table.order(validOrder).draw();
+              const scroll = $(table.table().container()).find('.dt-scroll-body');
+              scroll.scrollLeft(left);
+              scroll.scrollTop(top);
+            }
+          } else if (view.kind !== "club")
+            this.handleUpdateClassResults(data, false);
+          else
+            this.handleUpdateClubResults(data, false);
+          this.resultStructure = structure;
+          this.resultRendered = true;
+          this.resultNeedsRender = false;
+        }
+        this.showResultMetadata(result, view);
+        this.resultFailures = 0;
+        this.resultError = null;
+      } catch (error) {
+        if (!current())
+          return;
+        this.resultError = error;
+        this.resultFailures++;
+        retryAfter = error.retryAfterMs ?? 0;
+        console.error("Failed to load " + view.kind + " results:", error);
+        $('#updateinterval').text(this.resourceText("_UPDATEERROR", "Error"))
+          .attr('title', this.resourceText("_RESULTSUPDATEFAILED", "Failed to update results"));
+        if (!this.resultRendered)
+          $('#' + this.resultsHeaderDiv).text(this.resourceText("_RESULTSLOADFAILED", "Failed to load results"));
+      } finally {
+        if (current()) {
+          this.resultController = null;
+          const interval = view.kind === "club" ? this.clubUpdateInterval : this.updateInterval;
+          if (this.updateAutomatically && this.isCompToday() && interval > 0 &&
+            this.resultError?.kind !== "unsupported") {
+            const delay = Math.min(interval * 2 ** Math.max(0, this.resultFailures - 1), Math.max(interval, 60000));
+            this.scheduleResultView(generation, Math.max(delay, retryAfter), () => this.loadResultView());
+          }
+        }
+      }
+    };
+
+    AjaxViewer.prototype.loadSpecialResult = async function (request, render, requiresClasses = true) {
+      const special = { request, render, requiresClasses, completed: false };
+      this.specialView = special;
+      const generation = this.resultGeneration;
+      const controller = new AbortController();
+      this.resultController = controller;
+      const current = () => generation === this.resultGeneration && !controller.signal.aborted;
+      try {
+        if (requiresClasses)
+          await this.ensureStreamClasses(controller.signal);
+        if (!current())
+          return;
+        const result = await request(this.getResultsSource(), controller.signal);
+        if (!current())
+          return;
+        render(result.data, result.meta);
+        special.completed = true;
+        this.resultError = null;
+        return result;
+      } catch (error) {
+        if (!current())
+          return;
+        this.resultError = error;
+        console.error("Failed to load results:", error);
+        $('#' + this.resultsHeaderDiv).text(this.resourceText("_RESULTSLOADFAILED", "Failed to load results"));
+      } finally {
+        if (current())
+          this.resultController = null;
+      }
+    };
+
     AjaxViewer.prototype.chooseClass = function (className) {
       if (className.length == 0)
         return;
-      var _this = this;
-      clearTimeout(this.resUpdateTimeout);
+      this.stopResultView();
+      this.resultView = null;
+      if (this.animating) {
+        this.curClassName = className;
+        this.curClubName = this.curSplitView = this.curRelayView = null;
+        if (!this.isSingleClass)
+          window.location.hash = className;
+        this.pendingNavigation = () => this.chooseClass(className);
+        this.scheduleResultView(this.resultGeneration, 100, this.pendingNavigation);
+        return;
+      }
+      this.resultRendered = false;
+      this.resultNeedsRender = false;
+      this.resultStructure = null;
+      this.resultFailures = 0;
       clearTimeout(this.updatePredictedTimeTimer);
       this.inactiveTimer = 0;
       if (this.currentTable != null && DataTable.isDataTable('#' + this.resultsDiv)) {
@@ -2280,6 +2288,7 @@ var LiveResults;
         }
         catch { }
       }
+      this.currentTable = null;
 
       // Remove dropdown class list
       $('#classColumnContent').removeClass('open').addClass('closed');
@@ -2298,80 +2307,23 @@ var LiveResults;
         $('#divLivelox').html('<a href="' + LiveloxLink + '">Livelox <img src="images/livelox32x32.png" style="height:1em;"></a>');
       }
 
-      var preTime = new Date().getTime();
-      var URLextra = "";
-
-      if (this.EmmaServer) {
-        URLextra = this.competitionId + "/classresults?class=" + encodeURIComponent(className);
+      if (!/^(?:startlist|plainresults)/.test(className)) {
+        const isCourse = className.startsWith("course::");
+        this.resultView = { kind: isCourse ? "course" : "class",
+          id: isCourse ? className.slice("course::".length) : className };
+        if (!this.isSingleClass)
+          window.location.hash = className;
+        return this.loadResultView(true);
       }
-      else if (!this.Time4oServer) {
-        var callStr = "";
-        if (className == "plainresults")
-          callStr = "&method=getplainresults&unformattedTimes=true";
-        else if (className == "plainresultstotal")
-          callStr = "&method=getplainresults&unformattedTimes=true&includetotal=true";
-        else if (className.includes("plainresultsclass_"))
-          callStr = "&method=getplainresults&unformattedTimes=true&classmask=" + className.replace("plainresultsclass_", "");
-        else if (className == "startlist")
-          callStr = "&method=getstartlist";
-        else { // Normal class
-          var includeTotal = (this.isMultiDayEvent && className.indexOf("course::") != 0);
-          callStr = "&method=getclassresults&unformattedTimes=true&class=" + encodeURIComponent(className)
-            + "&nosplits=" + this.noSplits + (includeTotal ? "&includetotal=true" : "");
-        }
-        URLextra = "?comp=" + this.competitionId + callStr;
-      }
-      else {
-        URLextra = "race/" + this.competitionId + "/entry";
-        if (!/startlist|plainresults/.test(className))
-          URLextra += "?raceClassId=" + this.activeClasses?.find(c => c.className === this.curClassName).id;
-      }
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: {},
-        dataTable: "json",
-        success: function (data, status, resp) {
-          var expTime = false;
-          try {
-            var postTime = new Date().getTime();
-            var varTime = Math.max(1000, postTime - preTime); // Uncertainty in server time. Add 1000 to account for seconds resultion
-            var reqTime = resp.getResponseHeader("date");
-            if (reqTime) {
-              var newTimeDiff = postTime - (new Date(reqTime).getTime() + 500);
-              if (Math.abs(newTimeDiff - _this.serverTimeDiff) > 1.5 * varTime)
-                _this.serverTimeDiff = newTimeDiff;
-            }
-            if (_this.Time4oServer && resp.status === 200) {
-              expTime = new Date(resp.getResponseHeader("date")).getTime() - _this.updateInterval;
-              _this.lastClassHash = resp.getResponseHeader("etag").slice(1, -1);
-              data = data || {};
-              data.status = "OK";
-              if (className == "startlist" || className.includes("plainresults"))
-                data.type = className;
-              else
-                data.type = "classresults";
-              data.rt = _this.updateInterval / 1000;
-            }
-            else if (_this.EmmaServer) {
-              expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.updateInterval;
-              data = data || {};
-              var etag = _this._extractEtag(resp);
-              if (etag)
-                _this.lastClassHash = etag;
-              data.status = "OK";
-              data.rt = _this.updateInterval / 1000;
-              if (data.splitcontrols == undefined && data.splitControls != undefined)
-                data.splitcontrols = data.splitControls;
-            }
-            else
-              expTime = new Date(resp.getResponseHeader("expires")).getTime();
-          }
-          catch { }
-          _this.updateClassResults(data, expTime);
-        }
-      });
       if (!this.isSingleClass)
         window.location.hash = className;
+      return this.loadSpecialResult((source, signal) => {
+        const options = { signal, classes: this.activeClasses, timeZone: this.timeZone, intervalMs: this.updateInterval };
+        if (className === "startlist")
+          return source.getStartList(options);
+        return source.getAllResults({ ...options, includeTotal: className === "plainresultstotal",
+          classMask: className.startsWith("plainresultsclass_") ? className.slice("plainresultsclass_".length) : undefined });
+      }, (data, meta) => this.updateClassResults(data, meta.receivedAt + meta.pollAfterMs - 1000));
     };
 
 
@@ -2388,11 +2340,8 @@ var LiveResults;
           data.splitcontrols = data.splitControls;
       }
 
-      if (data != null && data.rt != undefined && data.rt > 0)
+      if (!this.resultView && data != null && data.rt != undefined && data.rt > 0)
         this.updateInterval = data.rt * 1000;
-      if (data != null && data.lastchanged != undefined)
-        this.lastchanged = data.lastchanged;
-
       if (expTime) {
         var lastUpdate = new Date();
         lastUpdate.setTime(expTime - this.updateInterval + 1000);
@@ -2402,19 +2351,6 @@ var LiveResults;
       if (data != null && data.status == "OK") {
         this.currentTable = null;
 
-        if (this.Time4oServer) {
-          if (data.type == 'startlist' || data.type.includes('plainresults')) {
-            data = this.Time4oResultsToLiveres(data, this.activeClasses);
-          }
-          else {
-            const classInfo = this.activeClasses?.find(c => c.className === this.curClassName) ?? null;
-            if (classInfo == null)
-              return;
-            data = this.Time4oResultsToLiveres(data, classInfo);
-            if (data.updatedSplits.some(v => v))
-              this.updateSplitPlaces(data, data.updatedSplits);
-          }
-        }
         if (data.infotext)
           $('#divInfoText').html(data.infotext);
         if (data.className != null) {
@@ -2628,7 +2564,8 @@ var LiveResults;
           $('#numberOfRunners').html(NumRunText);
         }
         else if (data.results != null && data.results.length == 0) {
-          $('#divResults').html('<span style="font-size: 1em;"><span class="fa-solid fa-user-slash"></span> Ingen løpere i valgt klasse</span>');
+          $('#' + this.resultsDiv).html('<span style="font-size: 1em;"><span class="fa-solid fa-user-slash"></span> Ingen løpere i valgt klasse</span>');
+          $('#numberOfRunners').html('0');
         }
         // Normal class result view
         else if (data.results != null && data.results.length > 0) {
@@ -3303,15 +3240,9 @@ var LiveResults;
             }
           }
 
-          if (!this.Time4oServer && !this.EmmaServer)
-            this.lastClassHash = data.hash;
           this.updateClassRunnerCount(data.results);
           if (this.isCompToday()) {
             this.updatePredictedTimes(true); // Insert times only
-            if (this.lastchanged)
-              this.resUpdateTimeout = setTimeout(function () { _this.checkForChanges(); }, this.updateInterval);
-            else
-              this.resUpdateTimeout = setTimeout(function () { _this.checkForClassUpdate(); }, this.updateInterval);
             this.startPredictedTimeTimer();
           }
         }
@@ -3344,13 +3275,30 @@ var LiveResults;
       if (this.updateAutomatically) {
         $("#" + this.setAutomaticUpdateText).html("<b>" + this.resources["_AUTOUPDATE"] + ":</b> " + this.resources["_ON"] + " | <a href=\"javascript:LiveResults.Instance.setAutomaticUpdate(false);\">" + this.resources["_OFF"] + "</a>");
         this.updateLastPassings();
-        this.checkForClassUpdate();
+        this.streams.runners?.resume();
+        this.streams.radio?.resume();
+        this.updateClassList();
+        if (this.pendingNavigation)
+          this.pendingNavigation();
+        else if (this.resultView)
+          this.loadResultView(true);
+        else if (this.specialView && !this.specialView.completed)
+          this.loadSpecialResult(this.specialView.request, this.specialView.render, this.specialView.requiresClasses);
       }
       else {
+        const pending = this.pendingNavigation;
+        const special = this.specialView;
+        this.stopResultView();
+        this.pendingNavigation = pending;
+        this.specialView = special;
         clearTimeout(this.resUpdateTimeout);
-        clearTimeout(this.passingsUpdateTimer);
-        clearTimeout(this.radioPassingsUpdateTimer);
+        for (const name of Object.keys(this.streams))
+          this.stopStream(name);
         clearTimeout(this.classUpdateTimer);
+        this.classUpdateTimer = null;
+        this.classListController?.abort();
+        this.classListController = null;
+        this.classListRequest = null;
         $("#" + this.setAutomaticUpdateText).html("<b>" + this.resources["_AUTOUPDATE"] + ":</b> <a href=\"javascript:LiveResults.Instance.setAutomaticUpdate(true);\">" + this.resources["_ON"] + "</a> | " + this.resources["_OFF"] + "");
         if (this.currentTable) {
           $.each(this.currentTable.fnGetNodes(), function (idx, obj) {
@@ -3597,13 +3545,22 @@ var LiveResults;
 
 
     AjaxViewer.prototype.viewClubResults = function (clubName) {
-      var _this = this;
-      clearTimeout(this.resUpdateTimeout);
-      clearTimeout(this.updatePredictedTimeTimer);
+      this.stopResultView();
+      this.resultView = null;
       if (this.animating) {
-        setTimeout(function () { _this.viewClubResults(clubName); }, 500);
+        this.curClubName = clubName;
+        this.curClassName = this.curSplitView = this.curRelayView = null;
+        if (!this.isSingleClass)
+          window.location.hash = "club::" + clubName;
+        this.pendingNavigation = () => this.viewClubResults(clubName);
+        this.scheduleResultView(this.resultGeneration, 100, this.pendingNavigation);
         return;
       }
+      this.resultRendered = false;
+      this.resultNeedsRender = false;
+      this.resultStructure = null;
+      this.resultFailures = 0;
+      clearTimeout(this.updatePredictedTimeTimer);
       this.inactiveTimer = 0;
       if (this.currentTable != null && DataTable.isDataTable('#' + this.resultsDiv)) {
         try {
@@ -3611,6 +3568,7 @@ var LiveResults;
         }
         catch { }
       }
+      this.currentTable = null;
       $('#divResults').html('');
       $('#divLivelox').html('');
       $('#' + this.txtResetSorting).html('');
@@ -3622,50 +3580,10 @@ var LiveResults;
       $('#resultsHeader').html(this.resources["_LOADINGRESULTS"]);
       $('#openInNewWindowBtn').show();
 
-      var URLextra;
-      var headers = {};
-      if (this.Time4oServer) {
-        URLextra = "race/" + this.competitionId + "/entry?organisationId=" + clubName;
-      }
-      else {
-        URLextra = this.competitionId + "/clubresults?club=" + encodeURIComponent(clubName);
-      }
-
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: headers,
-        dataTable: "json",
-        success: function (data, status, resp) {
-          var expTime = false;
-          try {
-            if (_this.Time4oServer) {
-              expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.clubUpdateInterval;
-              data = data || {};
-              if (resp.status == 200) {
-                _this.lastClubHash = resp.getResponseHeader("etag").slice(1, -1);
-                data.status = "OK";
-                data.rt = _this.clubUpdateInterval / 1000;
-              }
-            }
-            else if (_this.EmmaServer) {
-              expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.clubUpdateInterval;
-              var etag = _this._extractEtag(resp);
-              if (etag)
-                _this.lastClubHash = etag;
-              data = data || {};
-              data.status = "OK";
-              data.rt = _this.clubUpdateInterval / 1000;
-            }
-            else
-              expTime = new Date(resp.getResponseHeader("expires")).getTime();
-            if (!_this.isSingleClass) {
-              window.location.hash = "club::" + clubName;
-            }
-            _this.updateClubResults(data, expTime);
-          }
-          catch { }
-        }
-      });
+      this.resultView = { kind: "club", id: clubName };
+      if (!this.isSingleClass)
+        window.location.hash = "club::" + clubName;
+      return this.loadResultView(true);
     };
 
 
@@ -3673,7 +3591,7 @@ var LiveResults;
       if (this.curClubName == null)
         return;
       var _this = this;
-      if (data.rt > 0)
+      if (!this.resultView && data.rt > 0)
         this.clubUpdateInterval = data.rt * 1000;
       $('#updateinterval').html(this.clubUpdateInterval / 1000);
       $('#liveIndicator').html('');
@@ -3683,7 +3601,7 @@ var LiveResults;
         $('#lastupdate').html(new Date(lastUpdate).toLocaleTimeString());
       }
       if (data != null && data.status == "OK") {
-        if (this.Time4oServer)
+        if (this.Time4oServer && !this.resultView)
           data = this.Time4oClubResultsToLiveres(data, _this.activeClasses);
         if (data.clubName != null)
           $('#' + this.resultsHeaderDiv).html('<b>' + data.clubName + '</b>');
@@ -4009,13 +3927,10 @@ var LiveResults;
           this.currentTable.buttons(0, null).containers().appendTo($('#colSelector'));
           if (!this.fixedTable)
             this.updateScrollY();
-          if (!this.Time4oServer && !this.EmmaServer)
-            this.lastClubHash = data.hash;
         }
       }
       this.updateClubOrder(); // Update position in table
       if (this.isCompToday()) {
-        this.resUpdateTimeout = setTimeout(function () { _this.checkForClubUpdate(); }, _this.clubUpdateInterval);
         this.updateClubTimes();
       }
     };
@@ -4147,8 +4062,16 @@ var LiveResults;
 
 
     AjaxViewer.prototype.viewRelayResults = function (className) {
-      var _this = this;
-      clearTimeout(this.resUpdateTimeout);
+      this.stopResultView();
+      this.resultView = null;
+      if (this.animating) {
+        this.curRelayView = className;
+        this.curClassName = this.curClubName = this.curSplitView = null;
+        window.location.hash = "relay::" + className;
+        this.pendingNavigation = () => this.viewRelayResults(className);
+        this.scheduleResultView(this.resultGeneration, 100, this.pendingNavigation);
+        return;
+      }
       this.inactiveTimer = 0;
       if (this.currentTable != null && DataTable.isDataTable('#' + this.resultsDiv)) {
         try {
@@ -4156,6 +4079,7 @@ var LiveResults;
         }
         catch { }
       }
+      this.currentTable = null;
       $('#classColumnContent').removeClass('open').addClass('closed');
       $('#divResults').html('');
       $('#divLivelox').html('');
@@ -4167,44 +4091,15 @@ var LiveResults;
       $('#resultsHeader').html(this.resources["_LOADINGRESULTS"]);
       $('#openInNewWindowBtn').hide();
 
-      var URLextra;
-      if (this.Time4oServer) {
-        var classId = this.activeClasses?.find(c => c.className === className).id;
-        classId = classId.replace('.1', '.all');
-        URLextra = "race/" + this.competitionId + "/entry?raceClassId=" + classId;
-      }
-      else {
-        URLextra = "?comp=" + this.competitionId + "&unformattedTimes=true&method=getrelayresults&class=" + encodeURIComponent(className)
-      }
-
-      $.ajax({
-        url: this.apiURL + URLextra,
-        headers: {},
-        dataType: "json",
-        success: function (data, status, resp) {
-          var expTime = false;
-          try {
-            if (_this.Time4oServer) {
-              expTime = new Date(resp.getResponseHeader("date")).getTime() + _this.updateInterval;
-              data = data || {};
-              if (resp.status == 200)
-                data.status = "OK";
-              else
-                data.status = "ERR";
-              data.rt = _this.updateInterval / 1000;
-            }
-            else
-              expTime = new Date(resp.getResponseHeader("expires")).getTime();
-            _this.updateRelayResults(data, expTime, className);
-          }
-          catch { }
-        }
-      });
       window.location.hash = "relay::" + className;
+      return this.loadSpecialResult((source, signal) => source.getRelayResults({
+        signal, className, classId: this.activeClasses?.find(c => c.className === className)?.id,
+        classes: this.activeClasses, timeZone: this.timeZone, intervalMs: this.updateInterval
+      }), (data, meta) => this.updateRelayResults(data, meta.receivedAt + this.clubUpdateInterval - 1000));
     };
 
 
-    AjaxViewer.prototype.updateRelayResults = function (data, expTime, className) {
+    AjaxViewer.prototype.updateRelayResults = function (data, expTime) {
       if (this.curRelayView == null)
         return;
       var _this = this;
@@ -4218,13 +4113,11 @@ var LiveResults;
         $('#lastupdate').html(new Date(lastUpdate).toLocaleTimeString());
       }
       if (data != null && data.status == "OK") {
-        if (this.Time4oServer)
-          data = this.Time4oRelayResultsToLiveres(data, className, this.activeClasses);
         if (data.className != null)
           $('#' + this.resultsHeaderDiv).html('<b>' + data.className + '</b>');
         if (data.legs != null && data.relayresults != null) {
           var legs = data.legs;
-          var numberOfTeams = data.relayresults[0].results.length;
+          var numberOfTeams = data.relayresults[0]?.results.length ?? 0;
           var numberOfRunners = legs * numberOfTeams;
           $('#numberOfRunners').html(numberOfRunners);
 
@@ -4421,10 +4314,14 @@ var LiveResults;
     AjaxViewer.prototype.viewSplitTimeResults = function (className, course) {
       if (!this.showEcardTimes)
         return
-      var _this = this;
-      clearTimeout(this.resUpdateTimeout);
+      this.stopResultView();
+      this.resultView = null;
       if (this.animating) {
-        setTimeout(function () { _this.viewSplitTimeResults(className, course); }, 500);
+        this.curSplitView = [className, course];
+        this.curClassName = this.curClubName = this.curRelayView = null;
+        window.location.hash = "splits::" + className + "::course::" + course;
+        this.pendingNavigation = () => this.viewSplitTimeResults(className, course);
+        this.scheduleResultView(this.resultGeneration, 100, this.pendingNavigation);
         return;
       }
       if (this.currentTable != null && DataTable.isDataTable('#' + this.resultsDiv)) {
@@ -4433,6 +4330,7 @@ var LiveResults;
         }
         catch { }
       }
+      this.currentTable = null;
       $('#divResults').html('');
 
       var classLink = className.replace('\'', '\\\'');
@@ -4451,19 +4349,10 @@ var LiveResults;
       this.curRelayView = null;
       $('#openInNewWindowBtn').hide();
 
-      var splitTimescompID = (this.Time4oServer ? this.LiveResID : this.competitionId);
-      $.ajax({
-        url: (this.Time4oServer ? this.splitApiURL : this.apiURL),
-        data: "comp=" + splitTimescompID + "&method=getclasscoursesplits&class="
-          + encodeURIComponent(className) + "&course=" + course,
-        dataType: "json",
-        success: function (data, status, resp) {
-          var expTime = new Date();
-          expTime.setTime(new Date(resp.getResponseHeader("expires")).getTime());
-          _this.updateSplitTimeResults(data, course, expTime);
-        }
-      });
       window.location.hash = "splits::" + className + "::course::" + course;
+      return this.loadSpecialResult((source, signal) => source.getCourseSplits({
+        signal, className, courseId: course, intervalMs: this.updateInterval
+      }), (data, meta) => this.updateSplitTimeResults(data, course, meta.receivedAt + meta.pollAfterMs - 1000), false);
     };
 
 

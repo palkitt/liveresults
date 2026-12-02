@@ -40,6 +40,9 @@ $_FIRSTPAGEARCHIVE = "Arkiv";
 
 //new 2.0
 $_LOADINGRESULTS = "Laster resultater...";
+$_RESULTSLOADFAILED = "Kunne ikke laste resultater";
+$_RESULTSUPDATEFAILED = "Kunne ikke oppdatere resultater";
+$_UPDATEERROR = "Feil";
 $_ON = "På";
 $_OFF = "Av";
 $_TEXTSIZE = "Tekststørrelse";

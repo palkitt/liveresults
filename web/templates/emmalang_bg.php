@@ -76,6 +76,9 @@ $_FIRSTPAGELIVE = "На живо";
 //new 2.0
 
 $_LOADINGRESULTS = "Зарежда резултати...";
+$_RESULTSLOADFAILED = "Неуспешно зареждане на резултатите";
+$_RESULTSUPDATEFAILED = "Неуспешно обновяване на резултатите";
+$_UPDATEERROR = "Грешка";
 
 $_ON = "Вкл";
 

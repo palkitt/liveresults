@@ -50,6 +50,9 @@ $_FIRSTPAGELIVE = "Živě";
 //new 2.0
 
 $_LOADINGRESULTS = "Načítám výsledky...";
+$_RESULTSLOADFAILED = "Výsledky se nepodařilo načíst";
+$_RESULTSUPDATEFAILED = "Výsledky se nepodařilo aktualizovat";
+$_UPDATEERROR = "Chyba";
 
 $_ON = "Zap";
 

@@ -210,11 +210,12 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.6.0/css/all.min.css">
   <link rel="stylesheet" href="css/style-liveres.css?v=20260830">
   <script src="<?= $DataTablesURL ?>datatables.min.js"></script>
-  <script language="javascript" type="text/javascript" src="js/liveresults.js?v=20260830"></script>
+  <script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-5"></script>
   <script language="javascript" type="text/javascript" src="js/liveresults.common.js?v=20260910"></script>
   <?php if ($isTime4oComp) { ?>
-    <script language="javascript" type="text/javascript" src="js/liveresults.time4o.js?v=20260910"></script>
+    <script language="javascript" type="text/javascript" src="js/liveresults.time4o.js?v=20261201-5"></script>
   <?php } ?>
+  <script src="js/liveresults.source.js?v=20261201-6"></script>
   <script language="javascript" type="text/javascript" src="js/FileSaver.js"></script>
   <script type="module" src="https://hstrekk.ru-stad.name/hstrekk.js"></script>
   <?php if (SiteConfig::$fathom_site_id) { ?>
@@ -263,6 +264,9 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
       _FIRSTPAGECHOOSE: "<?= $_FIRSTPAGECHOOSE ?>",
       _FIRSTPAGEARCHIVE: "<?= $_FIRSTPAGEARCHIVE ?>",
       _LOADINGRESULTS: "<?= $_LOADINGRESULTS ?>",
+      _RESULTSLOADFAILED: "<?= $_RESULTSLOADFAILED ?>",
+      _RESULTSUPDATEFAILED: "<?= $_RESULTSUPDATEFAILED ?>",
+      _UPDATEERROR: "<?= $_UPDATEERROR ?>",
       _ON: "<?= $_ON ?>",
       _OFF: "<?= $_OFF ?>",
       _TEXTSIZE: "<?= $_TEXTSIZE ?>",
@@ -322,7 +326,6 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
       <?php if ($isSpeaker) { ?>
         res.speakerView = true;
         res.inactiveTimeout = 24 * 3600;
-        res.updateRunnerList();
         var searchTimer = null;
         $('#searchBib').on('keyup', function() {
           clearTimeout(searchTimer);
@@ -330,24 +333,6 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
             res.searchRunner();
           }, 500);
         });
-      <?php } ?>
-
-      res.updateClassList(true);
-
-      <?php if ($isSingleClass) { ?>
-        setTimeout(function() {
-          res.chooseClass(<?= json_encode($singleClass, JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE) ?>);
-        }, 500);
-      <?php } else if ($isSingleClub) { ?>
-        setTimeout(function() {
-          res.viewClubResults(<?= json_encode($singleClub, JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE) ?>);
-        }, 500);
-      <?php } else { ?>
-        $("#divClasses").html("<?= $_LOADINGCLASSES ?>...");
-      <?php } ?>
-
-      <?php if ($showLastPassings) { ?>
-        res.updateLastPassings();
       <?php } ?>
 
       <?php if ($showEcardTimes) { ?>
@@ -396,6 +381,25 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 
       // Set Livelox ID
       res.LiveloxID = "<?= $liveloxid ?>";
+
+      <?php if (!$isSingleClass && !$isSingleClub) { ?>
+        $("#divClasses").html("<?= $_LOADINGCLASSES ?>...");
+      <?php } ?>
+      // The DOM is ready and configuration is complete; dependent Time4o reads await classes.
+      res.updateClassList(true);
+      <?php if ($isSingleClass) { ?>
+        res.chooseClass(<?= json_encode($singleClass, JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE) ?>);
+      <?php } else if ($isSingleClub) { ?>
+        res.viewClubResults(<?= json_encode($singleClub, JSON_HEX_TAG | JSON_INVALID_UTF8_SUBSTITUTE) ?>);
+      <?php } else { ?>
+        res.onload();
+      <?php } ?>
+      <?php if ($isSpeaker) { ?>
+        res.updateRunnerList();
+      <?php } ?>
+      <?php if ($showLastPassings) { ?>
+        res.updateLastPassings();
+      <?php } ?>
 
       var locked = undefined;
       if (typeof(Storage) !== "undefined")
@@ -613,7 +617,7 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
       });
       topBar = false;
       res.autoUpdateLastPassings = false;
-      clearTimeout(res.passingsUpdateTimer);
+      res.stopStream("passings");
     }
 
     function openInNewTab(type) {

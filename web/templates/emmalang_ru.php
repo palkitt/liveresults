@@ -46,6 +46,9 @@ $_FIRSTPAGELIVE = "Онлайн";
 
 //new 2.0
 $_LOADINGRESULTS = "Загрузка результатов...";
+$_RESULTSLOADFAILED = "Не удалось загрузить результаты";
+$_RESULTSUPDATEFAILED = "Не удалось обновить результаты";
+$_UPDATEERROR = "Ошибка";
 $_ON = "включено";
 $_OFF = "выключено";
 $_TEXTSIZE = "Размер текста";

@@ -42,6 +42,9 @@ $_FIRSTPAGEARCHIVE = "Archivo";
 $_FIRSTPAGELIVE = "En directo";
 //new 2.0
 $_LOADINGRESULTS = "Cargando resultados...";
+$_RESULTSLOADFAILED = "No se pudieron cargar los resultados";
+$_RESULTSUPDATEFAILED = "No se pudieron actualizar los resultados";
+$_UPDATEERROR = "Error";
 $_ON = "Sí";
 $_OFF = "No";
 $_TEXTSIZE = "Tamaño de texto";

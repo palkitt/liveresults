@@ -82,6 +82,9 @@ $_FIRSTPAGELIVE = "Élõ";
 //new 2.0
 
 $_LOADINGRESULTS = "Eredmények betöltése...";
+$_RESULTSLOADFAILED = "Az eredmények betöltése sikertelen";
+$_RESULTSUPDATEFAILED = "Az eredmények frissítése sikertelen";
+$_UPDATEERROR = "Hiba";
 
 $_ON = "Be";
 

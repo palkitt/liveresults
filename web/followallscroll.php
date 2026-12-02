@@ -95,8 +95,7 @@ if ($isTime4oComp) {
 	$rankedStartlist = -1;
 	$qualLimits = "";
 	$qualClasses = "";
-	$classListUrl = "https://center.time4o.com/api/v1/race/" . rawurlencode((string)$compID) . "/raceClass";
-	$classListData = null;
+	$classApiUrl = "https://center.time4o.com/api/v1/";
 } else {
 	$compName = $currentComp->CompName();
 	$compDate = $currentComp->CompDate();
@@ -108,8 +107,7 @@ if ($isTime4oComp) {
 	$rankedStartlist = $currentComp->RankedStartlist();
 	$qualLimits = $currentComp->QualLimits();
 	$qualClasses = $currentComp->QualClasses();
-	$classListUrl = "api/api.php";
-	$classListData = array("comp" => $compID, "method" => "getclasses");
+	$classApiUrl = "api/api.php";
 }
 
 header('Content-Type: text/html; charset=' . $CHARSET);
@@ -135,11 +133,12 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 	<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&display=swap">
 	<link rel="stylesheet" type="text/css" href="css/style-liveres.css">
 	<script src="<?= $DataTablesURL ?>datatables.min.js"></script>
-	<script language="javascript" type="text/javascript" src="js/liveresults.js"></script>
+	<script language="javascript" type="text/javascript" src="js/liveresults.js?v=20261201-5"></script>
 	<script language="javascript" type="text/javascript" src="js/liveresults.common.js"></script>
 	<?php if ($isTime4oComp) { ?>
-		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js"></script>
+		<script language="javascript" type="text/javascript" src="js/liveresults.time4o.js?v=20261201-5"></script>
 	<?php } ?>
+	<script src="js/liveresults.source.js?v=20261201-6"></script>
 	<script language="javascript" type="text/javascript">
 		var Resources = {
 			_TITLE: "<?= $_TITLE ?>",
@@ -170,6 +169,9 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 			_FIRSTPAGECHOOSE: "<?= $_FIRSTPAGECHOOSE ?>",
 			_FIRSTPAGEARCHIVE: "<?= $_FIRSTPAGEARCHIVE ?>",
 			_LOADINGRESULTS: "<?= $_LOADINGRESULTS ?>",
+			_RESULTSLOADFAILED: "<?= $_RESULTSLOADFAILED ?>",
+			_RESULTSUPDATEFAILED: "<?= $_RESULTSUPDATEFAILED ?>",
+			_UPDATEERROR: "<?= $_UPDATEERROR ?>",
 			_ON: "<?= $_ON ?>",
 			_OFF: "<?= $_OFF ?>",
 			_TEXTSIZE: "<?= $_TEXTSIZE ?>",
@@ -204,17 +206,6 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 		runnerStatus[13] = "<?= $_STATUSFINISHED ?>";
 
 		function handleGetClasses(data, compID, first, last) {
-			<?php if ($isTime4oComp) { ?>
-				if (!data || !Array.isArray(data.data)) {
-					return;
-				}
-				var classNormalizer = Object.create(LiveResults.AjaxViewer.prototype);
-				var classes = classNormalizer.Time4oClassesToLiveres(data).classes;
-				data = {
-					status: "OK",
-					classes: classes
-				};
-			<?php } ?>
 			if (data != null && data.status == "OK") {
 				if (!data.classes || !$.isArray(data.classes) || data.classes.length == 0) {
 					return null;
@@ -295,11 +286,11 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 								res[j].activeClasses = classes;
 							<?php } ?>
 
-							res[j].chooseClass(className);
-
 							// Qualification limits and classes (last limit is default)
 							res[j].qualLimits = [<?= $qualLimits ?>];
 							res[j].qualClasses = [<?= $qualClasses ?>];
+
+							res[j].chooseClass(className);
 
 							j++;
 						}
@@ -313,19 +304,17 @@ echo ("<?xml version=\"1.0\" encoding=\"$CHARSET\" ?>\n");
 		$(document).ready(function() {
 			first = <?= $first ?>;
 			last = <?= $last ?>;
-			$.ajax({
-				url: <?= json_encode($classListUrl) ?>,
-				<?php if ($classListData !== null) { ?>
-					data: <?= json_encode($classListData, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>,
-				<?php } ?>
-				success: function(data) {
-					handleGetClasses(data, <?= json_encode((string)$compID, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>, first, last);
-				},
-				error: function(xhr, status, error) {
-					console.error("Failed to load competition classes:", status, error);
-				},
-				dataType: "json"
+			const classNormalizer = Object.create(LiveResults.AjaxViewer.prototype);
+			const source = LiveResults.createSource({
+				provider: <?= json_encode($isTime4oComp ? "time4o" : "liveres") ?>,
+				baseUrl: <?= json_encode($classApiUrl) ?>,
+				competitionId: <?= json_encode((string)$compID, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>,
+				language: <?= json_encode($lang) ?>,
+				normalizeTime4oClasses: classNormalizer.Time4oClassesToLiveres?.bind(classNormalizer)
 			});
+			source.getClasses().then(result => {
+				handleGetClasses(result.data, <?= json_encode((string)$compID, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_AMP | JSON_HEX_QUOT | JSON_INVALID_UTF8_SUBSTITUTE) ?>, first, last);
+			}).catch(error => console.error("Failed to load competition classes:", error));
 
 			setTimeout(function() {
 				var divText = document.createElement('text');
