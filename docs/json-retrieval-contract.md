@@ -2,9 +2,9 @@
 
 ## Status
 
-Steps 1-6 are accepted and committed. Step 7 migrates the remaining in-scope
-result views and is awaiting review. Final performance and deployment
-verification remain for Step 8.
+Steps 1-7 are accepted and committed. Step 8 verification and deployment
+guidance are awaiting review. Hosted-provider, real-database and load checks
+remain deployment gates.
 See the [measured baseline](json-retrieval-baseline.md) for pre-migration behavior.
 
 Existing conversion behavior is protected by focused tests. The new
@@ -285,7 +285,7 @@ No new dependencies are required:
 
 ```powershell
 node --test web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.time4o.test.js web\js\tests\liveresults.php.test.js
-npx --no-install eslint web\js\liveresults.source.js web\js\liveresults.js web\js\liveresults.radio.js web\js\messages.js web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.php.test.js
+npx --no-install eslint web\js\liveresults.source.js web\js\liveresults.js web\js\liveresults.radio.js web\js\liveresults.time4o.js web\js\messages.js web\js\tests\liveresults.source.test.js web\js\tests\liveresults.classes.test.js web\js\tests\liveresults.php.test.js
 php -n -l web\api\jsonresponse.php
 php -n -l web\api\api.php
 php -n -l web\api\radioapi.php
@@ -535,3 +535,86 @@ CSV download and message-related writes, outside this JSON-read migration.
 
 Deploy the updated source, viewer, radio and Time4o scripts with their page
 references, version `20261201-5`; roll client assets back together if needed.
+
+## 11. Final verification, performance and rollout (Step 8 review)
+
+The focused suite passed 101 tests with no skips, including actual PHP
+endpoints running against an isolated synthetic data layer. Focused ESLint and
+PHP syntax checks passed for the migrated scripts, endpoints, fixture and
+changed pages. A browser on one loopback port made cross-origin requests to the
+fixture PHP API on another: the initial classes response was `200`, the
+exposed ETag could be sent in a preflighted conditional GET, and the response
+was a bodyless `304` with exposed polling metadata. Actual viewer and
+DataTables scripts rendered fixture data while navigating class to club and
+back using the URL hash; the standalone start-list renderer also loaded a
+runner. A browser request using the legacy `last_hash` returned the expected
+`200`/`NOT MODIFIED` JSON. These checks do not prove deployed hosting,
+HTTPS/proxy behavior or live provider compatibility.
+
+### Comparable isolated measurements
+
+The following compares the pre-migration PHP endpoint at commit `62f7486`
+with the current endpoint, both running on loopback with the same one-runner
+fixture and PHP CLI. Each unchanged case used 40 sequential requests after
+three warmups. Bytes are response-body bytes only, without headers,
+compression or CORS preflights; elapsed times include local HTTP and fixture
+logging, not just server CPU.
+
+| Unchanged operation | Initial body, both | Legacy `last_hash` body | Current `304` body | Fixture method calls per request, legacy/current | Median elapsed, legacy/current |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Classes | 283 B | 37 B | 0 B | 9 / 9 | 11.95 / 11.25 ms |
+| Class-change list | 153 B | 49 B | 0 B | 4 / 4 | 10.00 / 9.82 ms |
+| Class results, direct request | 502 B | 49 B | 0 B | 7 / 7 | 9.75 / 10.84 ms |
+
+Twenty synthetic changed-class cycles were also observed: each used two
+application requests (change list, then results), with median end-to-end
+detection/read times of 32.22 ms for the legacy request sequence and 22.01 ms
+for the current source. This excludes polling wait and browser rendering. The
+small, single-process samples are not a production latency or CPU benchmark;
+they show neither a reliable speedup nor real MySQL query costs.
+
+The selected LiveRes class retains the lightweight change-list strategy.
+Unlike the baseline, the source also revalidates the full class representation
+after its configured class-list interval (initially 60 seconds) so metadata
+changes not reflected in result timestamps are eventually detected. At a
+five-second result interval this can replace approximately one of twelve
+unchanged change-list checks per minute with a full class-result request.
+The fixture's full request used seven data-layer method calls versus four for a
+change check; constructing and hashing the full response also costs CPU even
+when the body is not sent. Actual database work scales with the competition and
+number of viewers. The approximate baseline request rates in the
+[inventory](json-retrieval-baseline.md#5-polling-and-request-count-baseline)
+remain useful, but the forced full revalidation is an additional server-cost
+trade-off, not evidence that the old and new workloads are equivalent.
+
+Before rollout, compare query counts, CPU, throughput and end-to-end update
+latency using a representative isolated MySQL dataset, realistic concurrency,
+and matching polling intervals. Explicitly decide whether the added periodic
+full-read cost is acceptable; do not infer acceptance from the fixture
+measurements. Validate the v2 cursor assumptions and backfill limits described
+in section 9. If the cost is unacceptable, investigate an optimization without
+silently weakening metadata freshness or switching all polls to direct full
+reads.
+
+### Staged deployment and rollback checklist
+
+1. Back up the deployed release and deploy `api.php`, `radioapi.php`,
+   `jsonresponse.php`, and the updated competition data layer together.
+   Keep legacy hash/cursor support enabled. Do not deploy the new clients
+   against old PHP endpoints.
+2. On staging, exercise both legacy and modern GETs, including `200`, bodyless
+   `304`, preflight and exposed headers through the actual HTTPS host, proxy
+   and compression layers. Verify old clients and v2 cursor pagination against
+   an isolated representative database.
+3. Deploy the source, viewer, radio, Time4o and message scripts, language
+   templates, and affected page references together. Use the versioned
+   references from the committed pages (`20261201-5` for changed Step 7
+   assets). Verify caches and CDNs serve a consistent release.
+4. Smoke-test main and single-class views, class/club navigation, scrolling
+   multi-viewers, radio, start registration, standalone start lists, and the
+   message page. Test supported LiveRes, Time4o and Emma operations, upstream
+   CORS/ETag behavior, cancellation, errors and update timing in staging.
+5. If clients fail, roll back the JavaScript, page references and language
+   assets as a matching set while retaining the backward-compatible PHP
+   release. Verify legacy callers again. Removing old hashes or API fields is
+   a separate change, not part of this rollout.
